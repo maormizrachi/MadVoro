@@ -27,6 +27,8 @@
 #include <array>
 #include <tuple>
 #include <limits>
+#include <unordered_set>
+#include <type_traits>
 #include <boost/container/flat_map.hpp>
 #include <boost/container/flat_set.hpp>
 #include <boost/multiprecision/cpp_dec_float.hpp>
@@ -48,16 +50,17 @@
 #include "types.hpp"
 #include "elementary/Face3D.hpp"
 #include "delaunay/Delaunay3D.hpp"
+#include "delaunay/Delaunay2D.hpp"
 #include "geometry/Intersections.hpp"
 #include "utils/Predicates3D.hpp"
 #include <MeshDecomposer3D/hilbert/HilbertOrder3D.hpp>
 #include "range/SmallRangeAgent.hpp"
 #include "range/BigRangeAgent.hpp"
-#include "range/ClosestRanksMode.hpp"
 #include "range/FlatOctTreeFinder.hpp"
 #include "utils/container_utils.hpp"
 #include <spatial_ds/utils/BoundingBox.hpp>
 #include "exception/MadVoroException.hpp"
+#include "exception/InvalidArgumentException.hpp"
 #include "elementary/PointOps.hpp"
 
 #ifdef MADVORO_WITH_MPI
@@ -108,7 +111,7 @@ inline bool DetailedAgreed()
 }
 
 #ifdef TIMING
-#define VORONOI_TIMING(name) (auto name = std::chrono::high_resolution_clock::now();)
+#define VORONOI_TIMING(name) auto name = std::chrono::high_resolution_clock::now()
 #define VORONOI_REPORT_TIMING(caption,start,end) ({auto duration = std::chrono::duration<double>(end - start).count(); if(rank == 0) std::cout << "Time for " << caption << ": " << duration << " seconds" << std::endl;})
 #else
 #define VORONOI_TIMING(name) (void)0;
@@ -123,10 +126,183 @@ namespace MadVoro {
 
 using namespace MadVoro::fallback;
 
+#if defined(TIMING) && defined(MADVORO_WITH_MPI)
+/**
+ * Wall time of the stages of one parallel build. Rank 0 prints the max and the mean over ranks, since rank 0 alone hides
+ * the load imbalance. Only with -DTIMING.
+*/
+class BuildStageTimer
+{
+public:
+    enum Stage { Prepare, LocalDelaunay, Setup, GhostSearch, Faces, CMs, Volumes, StageCount };
+
+    BuildStageTimer() : last_(std::chrono::high_resolution_clock::now()) {}
+
+    void Lap(Stage stage)
+    {
+        const auto now = std::chrono::high_resolution_clock::now();
+        seconds_[stage] += std::chrono::duration<double>(now - last_).count();
+        last_ = now;
+    }
+
+    void Report(const MPI_Comm &comm) const
+    {
+        int rank, size;
+        MPI_Comm_rank(comm, &rank);
+        MPI_Comm_size(comm, &size);
+        std::array<double, StageCount + 1> local{}, maximum{}, sum{};
+        std::copy(seconds_.begin(), seconds_.end(), local.begin());
+        local[StageCount] = std::accumulate(seconds_.begin(), seconds_.end(), 0.0);
+        MPI_Reduce(local.data(), maximum.data(), StageCount + 1, MPI_DOUBLE, MPI_MAX, 0, comm);
+        MPI_Reduce(local.data(), sum.data(), StageCount + 1, MPI_DOUBLE, MPI_SUM, 0, comm);
+        if(rank != 0)
+        {
+            return;
+        }
+        static const char *names[StageCount + 1] = {"prepare", "local_delaunay", "setup", "ghost_search", "faces", "cms", "volumes", "total"};
+        std::cout << "VoronoiStages [s, max/mean over " << size << " ranks]:";
+        for(size_t i = 0; i <= StageCount; ++i)
+        {
+            std::cout << " " << names[i] << " " << maximum[i] << "/" << sum[i] / size;
+        }
+        std::cout << std::endl;
+    }
+
+private:
+    std::array<double, StageCount> seconds_{};
+    std::chrono::high_resolution_clock::time_point last_;
+};
+#define VORONOI_STAGE_TIMER(timer) BuildStageTimer timer
+#define VORONOI_STAGE_LAP(timer, stage) timer.Lap(BuildStageTimer::stage)
+#define VORONOI_STAGE_REPORT(timer, comm) timer.Report(comm)
+#else
+#define VORONOI_STAGE_TIMER(timer) (void)0
+#define VORONOI_STAGE_LAP(timer, stage) (void)0
+#define VORONOI_STAGE_REPORT(timer, comm) (void)0
+#endif // TIMING && MADVORO_WITH_MPI
+
+//! What the last BuildPlaneFaces call did on this rank
+struct PlaneFaceStats
+{
+    size_t cells = 0;
+    size_t faces = 0;
+    size_t droppedEdges = 0; // in-plane edges shorter than PLANE_FACE_EDGE_TOLERANCE times their generators' distance
+    size_t droppedFaces = 0; // faces towards in-plane neighbors that the cleanup removed
+};
+
 #define LARGE_POINTS_SHRINK_RADIUS_RATIO 0.95
+#define PLANE_AXIS_MIRROR_LABEL (std::size_t(1) << 63) // a plane build's mirror of local point k across y = 0 has label k | this
+#define PLANE_FACE_EDGE_TOLERANCE 1e-12 // BuildPlaneFaces drops in-plane edges shorter than this times their generators' distance
 #define RANGE_MAX_POINTS_TO_GET 15 // 15
 #define RADIUSES_GROWING_FACTOR 1.1
 #define RADIUS_UNINITIALIZED -1
+
+template <typename PointT>
+inline typename PointT::coord_type WrapPeriodicScalar(typename PointT::coord_type x, typename PointT::coord_type lo, typename PointT::coord_type hi)
+{
+    typename PointT::coord_type L = hi - lo;
+    typename PointT::coord_type r = std::fmod(x - lo, L);
+    if(r < typename PointT::coord_type(0))
+    {
+        r += L;
+    }
+    typename PointT::coord_type y = lo + r;
+    if(!(y < hi))
+    {
+        y = lo;
+    }
+    return y;
+}
+
+template <typename PointT>
+inline bool SphereIntersectsAABB(const PointT &center, typename PointT::coord_type radius, const PointT &tileLL, const PointT &tileUR)
+{
+    using coord_type = typename PointT::coord_type;
+    coord_type d2 = coord_type(0);
+    if(center.x < tileLL.x)
+    {
+        d2 += (tileLL.x - center.x) * (tileLL.x - center.x);
+    }
+    else if(center.x > tileUR.x)
+    {
+        d2 += (center.x - tileUR.x) * (center.x - tileUR.x);
+    }
+    if(center.y < tileLL.y)
+    {
+        d2 += (tileLL.y - center.y) * (tileLL.y - center.y);
+    }
+    else if(center.y > tileUR.y)
+    {
+        d2 += (center.y - tileUR.y) * (center.y - tileUR.y);
+    }
+    if(center.z < tileLL.z)
+    {
+        d2 += (tileLL.z - center.z) * (tileLL.z - center.z);
+    }
+    else if(center.z > tileUR.z)
+    {
+        d2 += (center.z - tileUR.z) * (center.z - tileUR.z);
+    }
+    constexpr coord_type eps = std::numeric_limits<coord_type>::epsilon();
+    return d2 <= radius * radius * (coord_type(1) + coord_type(64) * eps);
+}
+
+inline int GetBoxFaceAxis(size_t faceIdx)
+{
+    static const int axisMap[] = {2, 1, 0, 1, 0, 2};
+    return axisMap[faceIdx % 6];
+}
+
+template <typename QueryDataType, typename PointT>
+inline void ExpandPeriodicQueries(const std::vector<QueryDataType> &baseQueries,
+                                  const std::array<bool, 3> &periodic,
+                                  const PointT &ll,
+                                  const PointT &ur,
+                                  std::vector<QueryDataType> &expanded)
+{
+    PointT L = ur - ll;
+    const int minSx = periodic[0] ? -1 : 0;
+    const int maxSx = periodic[0] ? 1 : 0;
+    const int minSy = periodic[1] ? -1 : 0;
+    const int maxSy = periodic[1] ? 1 : 0;
+    const int minSz = periodic[2] ? -1 : 0;
+    const int maxSz = periodic[2] ? 1 : 0;
+    expanded.clear();
+    expanded.reserve(baseQueries.size() * 8);
+    for(const QueryDataType &baseQuery : baseQueries)
+    {
+        expanded.push_back(baseQuery);
+        for(int sx = minSx; sx <= maxSx; ++sx)
+        {
+            for(int sy = minSy; sy <= maxSy; ++sy)
+            {
+                for(int sz = minSz; sz <= maxSz; ++sz)
+                {
+                    if(sx == 0 && sy == 0 && sz == 0)
+                    {
+                        continue;
+                    }
+                    PointT translation(L.x * sx, L.y * sy, L.z * sz);
+                    PointT tileLL = ll + translation;
+                    PointT tileUR = ur + translation;
+                    if(!SphereIntersectsAABB(baseQuery.center, baseQuery.radius, tileLL, tileUR))
+                    {
+                        continue;
+                    }
+                    QueryDataType periodicQuery = baseQuery;
+                    periodicQuery.imageTranslation = translation;
+                    periodicQuery.center = baseQuery.center - translation;
+                    if constexpr(std::is_same_v<QueryDataType, BigRangeQueryData<PointT>>)
+                    {
+                        periodicQuery.originalPoint = baseQuery.originalPoint - translation;
+                        periodicQuery.askOnlyClose = false;
+                    }
+                    expanded.push_back(periodicQuery);
+                }
+            }
+        }
+    }
+}
 
 typedef std::array<std::size_t, 4> b_array_4;
 typedef std::array<std::size_t, 3> b_array_3;
@@ -193,6 +369,14 @@ private:
 
   double GetRadius(const size_t &index) const;
 
+  // Sphere the ghost search uses for a tetrahedron: its circumsphere, or with a generator plane (SetGeneratorPlane)
+  // the circle where the circumsphere meets the plane. `point` is a vertex of the tetrahedron on the plane.
+  PointT GetSearchCenter(const size_t &tetraIdx) const;
+
+  double GetSearchRadius(const size_t &tetraIdx, const PointT &point) const;
+
+  double GetMaxSearchRadius(const size_t &pointIdx) const;
+
   void CalcAllCM(void);
 
   vector<std::pair<std::size_t, std::size_t> > SerialFindIntersections(bool first_run);
@@ -207,28 +391,50 @@ private:
 					vector<vector<size_t> > &past_duplicate);
   void BuildVoronoi(std::vector<size_t> const& order);
 
+  void BuildPlaneFaces(void);
+
+  void BuildLocalPlane(const std::vector<PointT> &activePoints, std::vector<size_t> &order);
+
+  void RefreshPlaneIncidence(void);
+
+  bool SimplexCheckBig(size_t index) const { return this->planeMesh_ ? this->plane_.Triangles()[index].checkBig : this->del_.tetras_[index].checkBig; }
+
+  void ClearSimplexCheckBig(size_t index)
+  {
+      if(this->planeMesh_)
+      {
+          this->plane_.Triangles()[index].checkBig = false;
+      }
+      else
+      {
+          this->del_.tetras_[index].checkBig = false;
+      }
+  }
+
+  void FinishFaces(size_t faceCount);
+
   size_t SetPointTetras(void);
 
   void InitialBoxBuild(std::vector<Face3D<PointT>> &box, std::vector<PointT> &normals);
+
+  // Builds del_ from the local points; with always-mirrored faces, each point is inserted followed by its mirrors
+  void BuildLocalDelaunay(const std::vector<PointT> &activePoints, std::pair<PointT, PointT> boundingBox, std::vector<size_t> &order);
 
   void BringSelfGhostPoints(const std::vector<BigRangeQueryData<PointT>> &bigQueries, const std::vector<SmallRangeQueryData<PointT>> &smallQueries,
                               BigRangeAgent<PointT> &bigRangeAgent, SmallRangeAgent<PointT> &smallRangeAgent,
                               boost::container::flat_map<size_t, size_t> &numOfResultsForBigPoints,
                               boost::container::flat_map<size_t, size_t> &numOfResultsForSmallPoints,
-                              std::unordered_set<size_t> &selfIgnorePoints,
-                              PartialBuildTraceDetail::RoundRecord *TraceRound = nullptr,
-                              MadVoro::DensePointBitset *selfIgnoreBitset = nullptr,
-                              std::vector<size_t> *selfQueryScratch = nullptr,
-                              int flatLocalTreeMode = 0);
+                              std::array<MadVoro::DensePointBitset, NUM_IMAGE_CODES> &selfIgnoreBitsets,
+                              std::vector<size_t> &selfQueryScratch,
+                              PartialBuildTraceDetail::RoundRecord *TraceRound = nullptr);
 
-  void SyncWave2BModes();
   void EnsureMyPointsTree() const;
-  void RecordVoronoiVerifyMismatch(const char *Kind, size_t IndexA, size_t IndexB);
-  void RecordVoronoiCenterVerifyMismatch(size_t TetraIdx, const PointT &Cached, const PointT &Computed);
-  void CheckVoronoiFastVerifyLocal() const;
-  #ifdef MADVORO_WITH_MPI
-    void CheckVoronoiFastVerify(const MPI_Comm &comm) const;
-  #endif // MADVORO_WITH_MPI
+
+  void BuildExtraTracked(const std::vector<PointT> &pts);
+
+  PointT InferPeriodicTranslation(const PointT &p) const;
+
+  bool IsPeriodicFace(size_t faceIdx) const;
     
   #ifdef MADVORO_WITH_MPI
     void BringGhostPointsToBuild(const MPI_Comm &comm);
@@ -311,16 +517,24 @@ private:
   std::array<PointT, 4> temp_points_;
   std::array<PointT, 5> temp_points2_;
   std::vector<Face3D<PointT>> box_faces_;
+  std::array<bool, 3> periodic_ = {false, false, false};
+  std::vector<PointT> periodicImageTranslation_;
+  mutable std::vector<std::size_t> periodicImagePhysical_;
+  // SetGeneratorPlane / SetAlwaysMirroredFaces
+  bool hasGeneratorPlane_ = false;
+  PointT generatorPlaneNormal_;
+  double generatorPlaneOffset_ = 0;
+  std::vector<size_t> alwaysMirroredFaces_;
+  bool alwaysMirroredInDelaunay_ = false; // the current build inserted those mirrors with the local points
+  bool planeFaces_ = false; // SetPlaneFaces
+  PlaneFaceStats planeFaceStats_;
+  bool planeMesh_ = false; // SetPlaneMesh
+  Delaunay2D<PointT> plane_; // the in-plane triangulation of a plane build (labels: point store indices)
 
   mutable std::shared_ptr<OctTree<IVec>> myPointsTree;
-  std::shared_ptr<OctTree<IVec>> allMyPointsTree;
   std::shared_ptr<MadVoro::FlatOctTreeFinder<PointT>> flatAllMyPointsTree_;
   mutable bool myPointsTreeLazyPending_ = false;
   bool myPointsTreeExpandedBounds_ = false;
-  size_t flatLocalTreeVerifyMismatches_ = 0;
-  std::string flatLocalTreeVerifyFirstMismatch_;
-  size_t voronoiFastVerifyMismatches_ = 0;
-  std::string voronoiFastVerifyFirstMismatch_;
   #ifdef MADVORO_WITH_MPI
     std::shared_ptr<PointsManager<PointT, VoronoiPayload<PointT>>> pointsManager;
     std::shared_ptr<const Kernelization3D::IndexingKernel3D<PointT>> indexingToSave = std::shared_ptr<const Kernelization3D::IndexingKernel3D<PointT>>();
@@ -409,7 +623,60 @@ public:
 
   void ReleaseMemory(void);
 
+  /*! \brief Returns spare container capacity to the allocator.
+      A rebuild on fewer points (after a load-balance repartition) leaves every
+      container with the capacity of the largest mesh it ever held; the default
+      conditional_shrink is compiled out, so call this after a rebuild. The mesh
+      stays fully usable. */
+  void ShrinkToFit(void);
+
   void BuildPartially(const std::vector<PointT> &allPoints, const std::vector<size_t> &indicesToBuild);
+
+  void SetPeriodicBoundaries(bool x, bool y, bool z);
+
+  /*! \brief Declares that every generator lies on the plane normal . x = offset (e.g. a thin wedge that mimics a 2D
+    cylindrical grid). A remote generator is then inside a tetrahedron's circumsphere only if it is inside the circle
+    where the sphere meets the plane, so the ghost search uses that circle. For tall, thin cells it is much smaller than
+    the circumsphere. A local generator off the plane makes the build throw.
+    \param normal Plane normal (any length)
+    \param offset Plane offset, in units of the given normal
+   */
+  void SetGeneratorPlane(const PointT &normal, double offset);
+
+  /*! \brief Box faces across which every local generator is mirrored at the start of each build, whatever its search
+    sphere (e.g. the two walls of a wedge, whose mirror images bound every cell). Indices refer to the box faces.
+   */
+  void SetAlwaysMirroredFaces(const std::vector<size_t> &faces);
+
+  /*! \brief Builds the faces of a wedge from the in-plane Voronoi polygons instead of the tetrahedra around each edge
+    (BuildPlaneFaces): every generator on z = 0 (SetGeneratorPlane((0, 0, 1), 0)) and two always-mirrored faces, the
+    walls, through the x-axis. Each cell is then its in-plane polygon, cut at y = 0, extended between the walls.
+   */
+  void SetPlaneFaces(bool planeFaces);
+
+  /*! \brief Plane build of a wedge: SetPlaneFaces, and the local triangulation is the 2D Delaunay of the in-plane points
+    (with each local generator's mirror across the axis y = 0) instead of the 3D Delaunay of the points and their wall
+    mirrors, which is degenerate by construction (six cospherical points per in-plane triangle). The ghost search uses the
+    triangles' circumcircles. The wall mirrors are still stored, at N + 4 + f N + k, as the walls' ghost points.
+   */
+  void SetPlaneMesh(bool planeMesh);
+
+  //! What the last build of the plane faces did on this rank
+  const PlaneFaceStats &GetPlaneFaceStats(void) const { return this->planeFaceStats_; }
+
+  std::array<bool, 3> GetPeriodicBoundaries() const;
+
+  bool HasPeriodicBoundaries() const;
+
+  void WrapPeriodicPoint(PointT &p) const;
+
+  PointT WrapPeriodicPoint(const PointT &p) const;
+
+  bool IsPeriodicImage(size_t delaunayIndex) const;
+
+  const PointT &GetPeriodicImageTranslation(size_t delaunayIndex) const;
+
+  size_t ResolvePeriodicImageIndex(size_t meshIndex) const;
 
   bool IsPointInCell(const PointT &point, size_t cellIndex, bool verbose = false) const;
 
@@ -910,13 +1177,22 @@ namespace
     }
 #endif
 
+    // Scratch buffers for the tetrahedron fan of a single Voronoi face.  A face on
+    // the seam between a finely and a coarsely resolved region of the mesh can have
+    // far more vertices than the inline capacity, so these have to be able to grow
+    // onto the heap instead of being a hard limit.
+    template <typename T>
+    using face_scratch = boost::container::small_vector<T, 128>;
+
     template <typename PointT>
-    double CleanDuplicates(std::array<size_t, 128> const &indeces, const vector<PointT> &points,
+    double CleanDuplicates(face_scratch<size_t> const &indeces, const vector<PointT> &points,
                                                  boost::container::small_vector<size_t, 8> &res, double R,
-                                                 std::array<double, 128> &diffs,
-                                                 std::array<PointT, 128> &vtemp, const size_t N)
+                                                 face_scratch<double> &diffs,
+                                                 face_scratch<PointT> &vtemp, const size_t N)
     {
         res.clear();
+        diffs.resize(N);
+        vtemp.resize(N);
         for (size_t i = 0; i < N; ++i)
             vtemp[i] = points[indeces[i]];
         for (size_t i = N - 1; i > 0; --i)
@@ -942,10 +1218,11 @@ namespace
     }
 
     template <typename PointT>
-    bool CleanSameLine(boost::container::small_vector<size_t, 8> &indeces, vector<PointT> const& face_points, std::array<double, 128> &area_vec_temp)
+    bool CleanSameLine(boost::container::small_vector<size_t, 8> &indeces, vector<PointT> const& face_points, face_scratch<double> &area_vec_temp)
     {
         point_vec old;
         size_t const N = indeces.size();
+        area_vec_temp.resize(N);
         double const small_fraction = 1e-14;
         // double const medium_fraction = 3e-1;
         // Find correct normal
@@ -1054,14 +1331,16 @@ namespace
     template <typename PointT>
     bool CleanSameLineFast(boost::container::small_vector<size_t, 8> &indeces,
                            vector<PointT> const &face_points,
-                           std::array<double, 128> &area_vec_temp,
-                           std::array<PointT, 128> &normals_temp)
+                           face_scratch<double> &area_vec_temp,
+                           face_scratch<PointT> &normals_temp)
     {
         size_t const N = indeces.size();
-        if(N < 3 || N > 128)
+        if(N < 3)
         {
             return CleanSameLine(indeces, face_points, area_vec_temp);
         }
+        area_vec_temp.resize(N);
+        normals_temp.resize(N);
         double const small_fraction = 1e-14;
         double max_value = 0.0;
         size_t max_index = 0;
@@ -1104,7 +1383,7 @@ namespace
     template <typename PointT>
 
     void MakeRightHandFace(boost::container::small_vector<size_t, 8> &indeces, PointT const &point, vector<PointT> const &face_points,
-                                                 std::array<size_t, 128> &temp, double areascale)
+                                                 face_scratch<size_t> &temp, double areascale)
     {
         PointT V1, V2;
         size_t counter = 0;
@@ -1112,19 +1391,36 @@ namespace
         V1 = face_points[indeces[counter + 1]];
         V1 -= face_points[indeces[counter]];
         double AScale = 1e-14 * areascale;
+        // These loops skip degenerate edges, and the release build compiles asserts
+        // out, so the bounds have to be checked explicitly: a face whose every edge
+        // is below the area scale would otherwise index past `indeces`.
         while (ScalarProd(V1, V1) < AScale)
         {
             ++counter;
-            assert(counter < N);
+            if(counter >= N)
+            {
+                MadVoro::Exception::MadVoroException eo("MakeRightHandFace: every edge of the face is degenerate");
+                eo.addEntry("N", N);
+                eo.addEntry("areascale", areascale);
+                eo.addEntry("first face point", face_points[indeces[0]]);
+                throw eo;
+            }
             V1 = face_points[indeces[(counter + 1) % N]];
-            V1 -= face_points[indeces[counter]];
+            V1 -= face_points[indeces[counter % N]];
         }
         V2 = face_points[indeces[(counter + 2) % N]];
         V2 -= face_points[indeces[(counter + 1) % N]];
         while (ScalarProd(V2, V2) < AScale)
         {
             ++counter;
-            assert(counter < 2 * N);
+            if(counter >= 2 * N)
+            {
+                MadVoro::Exception::MadVoroException eo("MakeRightHandFace: could not find a second non degenerate edge of the face");
+                eo.addEntry("N", N);
+                eo.addEntry("areascale", areascale);
+                eo.addEntry("first face point", face_points[indeces[0]]);
+                throw eo;
+            }
             V2 = face_points[indeces[(counter + 2) % N]];
             V2 -= face_points[indeces[(counter + 1) % N]];
         }
@@ -1132,6 +1428,7 @@ namespace
         if (ScalarProd(CrossProduct(V1, V2), point - face_points[indeces[0]]) > 0)
         {
             const size_t Ninner = indeces.size();
+            temp.resize(Ninner);
 #if defined(__INTEL_COMPILER) || defined(__INTEL_LLVM_COMPILER)
 #pragma omp simd early_exit
 #endif
@@ -1164,11 +1461,13 @@ namespace
 
     template <typename PointT>
     void CalcFaceAreaCM(boost::container::small_vector<size_t, 8> const &indeces, std::vector<PointT> const &allpoints,
-                                            std::array<PointT, 128> &points, double &Area, PointT &CM,
-                                            std::array<double, 128> &Atemp)
+                                            face_scratch<PointT> &points, double &Area, PointT &CM,
+                                            face_scratch<double> &Atemp)
     {
         //CM.Set(0.0, 0.0, 0.0);
         size_t Nloop = indeces.size();
+        points.resize(Nloop);
+        Atemp.resize(Nloop);
 #if defined(__INTEL_COMPILER) || defined(__INTEL_LLVM_COMPILER)
 #pragma ivdep
 #endif
@@ -1231,6 +1530,11 @@ namespace
 template <typename PointT>
 size_t Voronoi3D<PointT>::SetPointTetras(void)
 {
+    if(this->planeMesh_)
+    {
+        this->RefreshPlaneIncidence();
+        return 0;
+    }
     std::vector<Tetrahedron> &tetras = this->del_.tetras_;
     std::vector<std::pair<size_t, Tetrahedron>> &changed_tetras = this->del_.changed_tetras_;
     boost::container::flat_set<size_t> const &empty_tetras = this->del_.empty_tetras_;
@@ -1396,7 +1700,6 @@ Voronoi3D<PointT>::Voronoi3D(PointT const &ll, PointT const &ur) : ll_(ll), ur_(
                                                               indicesInAllMyPoints(), indicesInInputPoints(), allMyPointInputIndices()
 {
     this->box_faces_ = BuildBox(this->ll_, this->ur_);
-    this->SyncWave2BModes();
     #ifdef MADVORO_WITH_MPI
         // initialize points manager
         this->pointsManager = std::shared_ptr<HilbertPointsManager<PointT, VoronoiPayload<PointT>>>(new HilbertPointsManager<PointT, VoronoiPayload<PointT>>(this->ll_, this->ur_));
@@ -1501,6 +1804,56 @@ double Voronoi3D<PointT>::GetMinRadius(const size_t &index) const
     return res;
 }
 
+template <typename PointT>
+PointT Voronoi3D<PointT>::GetSearchCenter(const size_t &tetraIdx) const
+{
+    if(this->planeMesh_)
+    {
+        double cx, cy, radius;
+        this->plane_.Circumcircle(tetraIdx, cx, cy, radius);
+        return PointT(cx, cy, 0);
+    }
+    this->GetRadius(tetraIdx); // computes the centre if it is not cached yet
+    const PointT &center = this->tetra_centers_[tetraIdx];
+    if(not this->hasGeneratorPlane_)
+    {
+        return center;
+    }
+    return center - (ScalarProd(center, this->generatorPlaneNormal_) - this->generatorPlaneOffset_) * this->generatorPlaneNormal_;
+}
+
+/**
+ * Radius of the ghost-search sphere for a tetrahedron that has `point` as a vertex. With a generator plane, `point` is on
+ * the plane, so it lies on the circle where the circumsphere meets the plane, and its distance from the projected centre is
+ * that circle's radius. The small margin covers the round-off of the circumcentre (CalcTetraRadiusCenter accepts 1e-6).
+*/
+template <typename PointT>
+double Voronoi3D<PointT>::GetSearchRadius(const size_t &tetraIdx, const PointT &point) const
+{
+    const double radius = this->GetRadius(tetraIdx);
+    if(not this->hasGeneratorPlane_)
+    {
+        return radius;
+    }
+    return fastabs(this->GetSearchCenter(tetraIdx) - point) + 1e-6 * radius;
+}
+
+template <typename PointT>
+double Voronoi3D<PointT>::GetMaxSearchRadius(const size_t &pointIdx) const
+{
+    if(not this->hasGeneratorPlane_)
+    {
+        return this->GetMaxRadius(pointIdx);
+    }
+    const PointT &point = this->del_.points_[pointIdx];
+    double res = 0;
+    for(const size_t &tetraIdx : PointTetras_[pointIdx])
+    {
+        res = std::max(res, this->GetSearchRadius(tetraIdx, point));
+    }
+    return res;
+}
+
 /**
  * if the initial box does not exist, builds its faces according to the leftmost and rightmost points.
  * If it does, does not build the faces again.
@@ -1529,7 +1882,8 @@ template <typename PointT>
 void Voronoi3D<PointT>::BuildInitialize(size_t num_points)
 {
     ++buildGeneration_;
-    this->SyncWave2BModes();
+    this->periodicImageTranslation_.clear();
+    this->periodicImagePhysical_.clear();
     // assert(num_points > 0);
     // Clear data
     PointTetras_.clear();
@@ -1592,7 +1946,9 @@ bool Voronoi3D<PointT>::PointInMyDomain(const PointT &point) const
 template <typename PointT>
 inline int Voronoi3D<PointT>::GetOwner(const PointT &point) const
 {
-    return this->pointsManager->getEnvironmentAgent()->getOwner(point);
+    PointT q = point;
+    this->WrapPeriodicPoint(q);
+    return this->pointsManager->getEnvironmentAgent()->getOwner(q);
 }
 
 template <typename PointT>
@@ -1985,7 +2341,6 @@ std::vector<PointT> Voronoi3D<PointT>::PrepareToBuildParallel(const std::vector<
     std::chrono::high_resolution_clock::time_point start, end;
     
     assert(this->pointsManager != nullptr);
-    this->SyncWave2BModes();
 
     rank_t rank;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -2297,52 +2652,15 @@ void Voronoi3D<PointT>::PreparePoints(const std::vector<PointT> &points, const s
 template <typename PointT>
 void Voronoi3D<PointT>::UpdatePointsTree(const std::vector<PointT> &activePoints)
 {
+    (void)activePoints;
     auto start = std::chrono::high_resolution_clock::now();
-    this->flatLocalTreeVerifyMismatches_ = 0;
-    this->flatLocalTreeVerifyFirstMismatch_.clear();
-    const int FlatMode = MadVoro::GetFlatLocalTreeMode();
 
     PointT width = this->ur_ - this->ll_;
     const PointT TreeLL = this->ll_ - width * 0.00001;
     const PointT TreeUR = this->ur_ + width * 0.00001;
 
-    if(FlatMode != 1)
-    {
-        this->allMyPointsTree = std::make_shared<OctTree<IVec>>(
-            IVec(TreeLL, std::numeric_limits<size_t>::max()),
-            IVec(TreeUR, std::numeric_limits<size_t>::max()));
-        size_t allPointsNum = this->allMyPoints.size();
-        for(size_t pointIdx = 0; pointIdx < allPointsNum; pointIdx++)
-        {
-            const PointT &point = this->allMyPoints[pointIdx];
-            this->allMyPointsTree->insert(IVec(point.x, point.y, point.z, pointIdx));
-        }
-    }
-    else
-    {
-        this->allMyPointsTree.reset();
-    }
-
-    if(FlatMode != 0)
-    {
-        this->flatAllMyPointsTree_ =
-            std::make_shared<MadVoro::FlatOctTreeFinder<PointT>>(this->allMyPoints, TreeLL, TreeUR);
-        if(FlatMode == 2 && this->flatAllMyPointsTree_->size() != this->allMyPointsTree->getSize())
-        {
-            if(this->flatLocalTreeVerifyMismatches_ == 0)
-            {
-                std::ostringstream text;
-                text << "UpdatePointsTree size mismatch flat=" << this->flatAllMyPointsTree_->size()
-                     << " ref=" << this->allMyPointsTree->getSize();
-                this->flatLocalTreeVerifyFirstMismatch_ = text.str();
-            }
-            ++this->flatLocalTreeVerifyMismatches_;
-        }
-    }
-    else
-    {
-        this->flatAllMyPointsTree_.reset();
-    }
+    this->flatAllMyPointsTree_ =
+        std::make_shared<MadVoro::FlatOctTreeFinder<PointT>>(this->allMyPoints, TreeLL, TreeUR);
 
     std::chrono::high_resolution_clock::time_point TraceSplit; // diagnostics: end of the all-owned tree
     if(this->PartialBuildTraceActive_)
@@ -2350,34 +2668,10 @@ void Voronoi3D<PointT>::UpdatePointsTree(const std::vector<PointT> &activePoints
         TraceSplit = std::chrono::high_resolution_clock::now();
     }
 
-    if(FlatMode == 0)
-    {
-        this->myPointsTreeLazyPending_ = false;
-        this->myPointsTreeExpandedBounds_ = true;
-        if(this->allMyPoints.size() == activePoints.size())
-        {
-            // not a real parital build
-            this->myPointsTree = this->allMyPointsTree;
-        }
-        else
-        {
-            this->myPointsTree = std::make_shared<OctTree<IVec>>(
-                IVec(TreeLL, std::numeric_limits<size_t>::max()),
-                IVec(TreeUR, std::numeric_limits<size_t>::max()));
-            for(size_t pointIdx = 0; pointIdx < this->Norg_; pointIdx++)
-            {
-                const PointT &point = this->allMyPoints[this->indicesInAllMyPoints[pointIdx]];
-                this->myPointsTree->insert(IVec(point.x, point.y, point.z, pointIdx));
-            }
-        }
-    }
-    else
-    {
-        // Lazy myPointsTree: built on demand only if GetContainingCell() is called.
-        this->myPointsTree.reset();
-        this->myPointsTreeLazyPending_ = true;
-        this->myPointsTreeExpandedBounds_ = true;
-    }
+    // Lazy myPointsTree: built on demand only if GetContainingCell() or periodic MockMesh() needs it.
+    this->myPointsTree.reset();
+    this->myPointsTreeLazyPending_ = true;
+    this->myPointsTreeExpandedBounds_ = true;
     auto end = std::chrono::high_resolution_clock::now();
     if(this->PartialBuildTraceActive_)
     {
@@ -2438,6 +2732,7 @@ std::vector<PointT> Voronoi3D<PointT>::BuildPartiallyParallel(const std::vector<
 
     std::chrono::high_resolution_clock::time_point start, end;
     START_TIMER_PREEMPTIVE("Prepare to build");
+    VORONOI_STAGE_TIMER(stageTimer);
 
     start = std::chrono::high_resolution_clock::now();
 
@@ -2462,6 +2757,7 @@ std::vector<PointT> Voronoi3D<PointT>::BuildPartiallyParallel(const std::vector<
         if(rank == 0)
             std::cout << "Post-LB point distribution: max=" << maxPts << ", min=" << minPts << std::endl;
     }
+    VORONOI_STAGE_LAP(stageTimer, Prepare);
 
     start = std::chrono::high_resolution_clock::now();
 
@@ -2483,7 +2779,7 @@ std::vector<PointT> Voronoi3D<PointT>::BuildPartiallyParallel(const std::vector<
     }
 
     order = HilbertOrder3D(activePoints);
-    this->del_.Build(activePoints, bounding_box.second, bounding_box.first, order);
+    this->BuildLocalDelaunay(activePoints, bounding_box, order);
 
     // updates the radiuses array of the tetrahedra, as well as the lists for each point what tetras it belongs to
     this->R_.resize(this->del_.tetras_.size());
@@ -2501,6 +2797,7 @@ std::vector<PointT> Voronoi3D<PointT>::BuildPartiallyParallel(const std::vector<
     {
         std::cout << "Time for initial build: " << std::chrono::duration<double>(end - start).count() << " seconds" << std::endl;
     }
+    VORONOI_STAGE_LAP(stageTimer, LocalDelaunay);
 
     if(this->radiuses.size() < this->Norg_)
     {
@@ -2552,12 +2849,14 @@ std::vector<PointT> Voronoi3D<PointT>::BuildPartiallyParallel(const std::vector<
     {
         std::cout << "Time for range agent: " << std::chrono::duration<double>(end - start).count() << " seconds" << std::endl;
     }
+    VORONOI_STAGE_LAP(stageTimer, Setup);
 
     START_TIMER_PREEMPTIVE("Bringing ghosts");
 
     start = std::chrono::high_resolution_clock::now();
     this->BringGhostPointsToBuild(MPI_COMM_WORLD);
     this->partialBuildStageSeconds_[5] = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - start).count();
+    VORONOI_STAGE_LAP(stageTimer, GhostSearch);
 
     if(Tracing)
     {
@@ -2575,14 +2874,12 @@ std::vector<PointT> Voronoi3D<PointT>::BuildPartiallyParallel(const std::vector<
     volume_.resize(Norg_);
     ContainerOps::conditional_shrink(volume_);
 
-    this->voronoiFastVerifyMismatches_ = 0;
-    this->voronoiFastVerifyFirstMismatch_.clear();
     if(not activePoints.empty())
     {
         // Create Voronoi
         BuildVoronoi(order);
     }
-    this->CheckVoronoiFastVerify(MPI_COMM_WORLD);
+    VORONOI_STAGE_LAP(stageTimer, Faces);
 
     if(Tracing)
     {
@@ -2596,6 +2893,7 @@ std::vector<PointT> Voronoi3D<PointT>::BuildPartiallyParallel(const std::vector<
     // std::vector<tetra_vec>().swap(this->PointTetras_);
 
     this->UpdateCMs();
+    VORONOI_STAGE_LAP(stageTimer, CMs);
 
     {
         const std::vector<rank_t> &correspondents = this->GetDuplicatedProcs();
@@ -2637,6 +2935,7 @@ std::vector<PointT> Voronoi3D<PointT>::BuildPartiallyParallel(const std::vector<
             this->TracePrepare_[Pbt::PrepareField::VorVolumeScatterS] += Pbt::Lap(TraceMark);
         }
     }
+    VORONOI_STAGE_LAP(stageTimer, Volumes);
 
     end = std::chrono::high_resolution_clock::now();
     this->partialBuildStageSeconds_[6] = std::chrono::duration<double>(end - start).count();
@@ -2645,6 +2944,7 @@ std::vector<PointT> Voronoi3D<PointT>::BuildPartiallyParallel(const std::vector<
     {
         std::cout << "Time for build Voronoi from Delaunay: " << std::chrono::duration<double>(end - start).count() << " seconds" << std::endl;
     }
+    VORONOI_STAGE_REPORT(stageTimer, MPI_COMM_WORLD);
 
     if(Tracing)
     {
@@ -2760,12 +3060,52 @@ inline boost::container::flat_map<size_t, std::pair<rank_t, size_t>> GetRemoteIn
     return whereNow;
 }
 
+struct MockMeshGhostAsk
+{
+    rank_t receiver = 0;
+    size_t pointIndex = 0;
+    double imageTx = 0.0;
+    double imageTy = 0.0;
+    double imageTz = 0.0;
+
+    bool operator==(MockMeshGhostAsk const &other) const
+    {
+        return receiver == other.receiver
+            && pointIndex == other.pointIndex
+            && imageTx == other.imageTx
+            && imageTy == other.imageTy
+            && imageTz == other.imageTz;
+    }
+
+    bool operator<(MockMeshGhostAsk const &other) const
+    {
+        if(receiver != other.receiver)
+        {
+            return receiver < other.receiver;
+        }
+        if(pointIndex != other.pointIndex)
+        {
+            return pointIndex < other.pointIndex;
+        }
+        if(imageTx != other.imageTx)
+        {
+            return imageTx < other.imageTx;
+        }
+        if(imageTy != other.imageTy)
+        {
+            return imageTy < other.imageTy;
+        }
+        return imageTz < other.imageTz;
+    }
+};
+
 template <typename PointT>
 void Voronoi3D<PointT>::MockMesh(void)
 {
     int rank, size;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
+    const bool periodic = this->HasPeriodicBoundaries();
     
     boost::container::flat_map<size_t, std::pair<rank_t, size_t>> whereNow = GetRemoteIndices(this->self_index_, this->sentprocs_, this->sentpoints_); // previous point -> holder (rank + index)
     assert(whereNow.size() == this->Norg_);
@@ -2779,7 +3119,6 @@ void Voronoi3D<PointT>::MockMesh(void)
     this->allMyPointInputIndices.resize(this->allMyPoints.size());
     std::iota(this->allMyPointInputIndices.begin(),
               this->allMyPointInputIndices.end(), size_t(0));
-    size_t numOfSelfPoints = this->self_index_.size();
 
     // this loop determines the points list, and the matching indices of each point (in the points list) to the long points list
     size_t allPointsSize = this->allMyPoints.size();
@@ -2791,21 +3130,73 @@ void Voronoi3D<PointT>::MockMesh(void)
     }
     
     // now find what ghosts should be sent
-    using GhostAsk = std::pair<rank_t, size_t>; // receiver rank, point index on sender
-    std::vector<std::vector<GhostAsk>> askToSend(size); // [sender][(receiver, point)...]
+    std::vector<std::vector<MockMeshGhostAsk>> askToSend(size); // [sender][(receiver, point, imageTranslation)...]
     std::vector<std::vector<PointT>> mirrorsToSend(size);
-    std::vector<PointT> allMirrors;
+    std::vector<std::vector<PointT>> periodicExtrasToBuild(size);
 
-    auto addAskToSend = [&](rank_t sender, rank_t receiver, size_t pointIndex)
+    auto periodicTranslationAt = [&](size_t delaunayIndex) -> PointT
+    {
+        if(!periodic || delaunayIndex >= this->periodicImageTranslation_.size())
+        {
+            return PointT();
+        }
+        return this->periodicImageTranslation_[delaunayIndex];
+    };
+
+    auto addAskToSend = [&](rank_t sender, rank_t receiver, size_t pointIndex, PointT const &imageTranslation)
     {
         if(sender == receiver)
         {
             return;
         }
-        askToSend[sender].emplace_back(receiver, pointIndex);
+        askToSend[sender].push_back(MockMeshGhostAsk{receiver, pointIndex, imageTranslation.x, imageTranslation.y, imageTranslation.z});
+    };
+
+    auto addPeriodicGhostOrAsk = [&](rank_t sender, rank_t receiver, size_t pointIndex, size_t oldNeighborIndex)
+    {
+        PointT imageTranslation = periodicTranslationAt(oldNeighborIndex);
+        if(periodic)
+        {
+            if(imageTranslation.x != typename PointT::coord_type(0)
+                || imageTranslation.y != typename PointT::coord_type(0)
+                || imageTranslation.z != typename PointT::coord_type(0))
+            {
+                if(sender == receiver)
+                {
+                    periodicExtrasToBuild[receiver].push_back(delaunayPoints[oldNeighborIndex]);
+                    return;
+                }
+            }
+            else if(sender == receiver)
+            {
+                return;
+            }
+        }
+        addAskToSend(sender, receiver, pointIndex, imageTranslation);
     };
 
     size_t previousN = this->Norg_;
+
+    // Resolves the pre-image of a periodic image in the previous mesh. This runs before
+    // BuildInitialize, so the points tree and the resolution cache still describe that mesh. The
+    // match is verified against the untranslated position, because an unverified nearest point is
+    // an arbitrary cell whenever the pre-image is not local.
+    auto resolveOldPreImage = [&](size_t oldImageIndex) -> size_t
+    {
+        const size_t preImage = this->ResolvePeriodicImageIndex(oldImageIndex);
+        if(preImage >= previousN)
+        {
+            return previousN;
+        }
+        PointT expected = delaunayPoints[oldImageIndex] - periodicTranslationAt(oldImageIndex);
+        this->WrapPeriodicPoint(expected);
+        if(fastabs(delaunayPoints[preImage] - expected) > 1e-8 * fastabs(this->ur_ - this->ll_))
+        {
+            return previousN;
+        }
+        return preImage;
+    };
+
     std::vector<size_t> neighbor_buf;
     for(size_t i = 0; i < previousN; i++)
     {
@@ -2819,24 +3210,40 @@ void Voronoi3D<PointT>::MockMesh(void)
             {
                 // original point and neighbor are both local
                 const auto &[neighborNewOwner, neighborNewIndex] = whereNow.at(neighbor);
-                addAskToSend(neighborNewOwner, newOwner, neighborNewIndex);
+                addAskToSend(neighborNewOwner, newOwner, neighborNewIndex, periodicTranslationAt(neighbor));
             }
             else
             {
                 assert(neighbor >= previousN + 4); // 4 for the big tetra
-                // neighbor is either a ghost or a mirror
+                // neighbor is either a ghost, a periodic image, or a mirror
                 auto it = ghostsInfo.find(neighbor);
                 if(it != ghostsInfo.end())
                 {
                     // neighbor is a ghost
                     const auto &[neighborNewOwner, neighborNewIndex] = it->second;
-                    addAskToSend(neighborNewOwner, newOwner, neighborNewIndex);
+                    addPeriodicGhostOrAsk(neighborNewOwner, newOwner, neighborNewIndex, neighbor);
+                }
+                else if(this->IsPeriodicImage(neighbor))
+                {
+                    // A periodic image has to follow its pre-image, not the cell it borders.
+                    // Repartitioning can hand the two to different ranks, and rebuilding the image on
+                    // the cell's rank alone leaves it with no owner to exchange its state and centroid
+                    // with. Route it the same way as any other ghost of the pre-image.
+                    const size_t preImage = resolveOldPreImage(neighbor);
+                    if(preImage < previousN)
+                    {
+                        const auto &[preImageNewOwner, preImageNewIndex] = whereNow.at(preImage);
+                        addPeriodicGhostOrAsk(preImageNewOwner, newOwner, preImageNewIndex, neighbor);
+                    }
+                    else
+                    {
+                        periodicExtrasToBuild[newOwner].push_back(delaunayPoints[neighbor]);
+                    }
                 }
                 else
                 {
-                    // mirror
+                    // Mirror across a non-periodic box face.
                     mirrorsToSend[newOwner].push_back(delaunayPoints[neighbor]);
-                    // allMirrors.push_back(delaunayPoints[neighbor]);
                 }
             }
         }
@@ -2860,7 +3267,18 @@ void Voronoi3D<PointT>::MockMesh(void)
         bounding_box.second.z = std::max(bounding_box.second.z, point.z);
     }
     order = HilbertOrder3D(new_points);
-    this->del_.Build(new_points, bounding_box.second, bounding_box.first, order);
+    if(this->planeMesh_)
+    {
+        this->BuildLocalPlane(new_points, order);
+    }
+    else
+    {
+        this->del_.Build(new_points, bounding_box.second, bounding_box.first, order);
+    }
+    if(periodic)
+    {
+        this->periodicImageTranslation_.assign(this->del_.points_.size(), PointT());
+    }
     // updates the radiuses array of the tetrahedra, as well as the lists for each point what tetras it belongs to
     this->R_.resize(this->del_.tetras_.size());
     ContainerOps::conditional_shrink(this->R_);
@@ -2901,19 +3319,62 @@ void Voronoi3D<PointT>::MockMesh(void)
     _prof("UpdateRangeFinder", std::chrono::duration<double>(_t1 - _t0).count());
     _t0 = std::chrono::high_resolution_clock::now();
 #endif
-    size_t countMirrors = 0;
+    if(periodic)
+    {
+        auto periodicExtrasResult = MPI_Exchange_sparse_by_rank(periodicExtrasToBuild, MPI_COMM_WORLD, MPI_EXCHANGE_SPARSE_TAG + 1);
+#ifdef TIMING
+        _t1 = std::chrono::high_resolution_clock::now();
+        _prof("PeriodicExtrasExchange", std::chrono::duration<double>(_t1 - _t0).count());
+        _t0 = std::chrono::high_resolution_clock::now();
+#endif
+        for(const auto &[_senderRank, incomingExtras] : periodicExtrasResult)
+        {
+            if(this->Norg_ > 0 && !incomingExtras.empty())
+            {
+                this->BuildExtraTracked(incomingExtras);
+            }
+        }
+#ifdef TIMING
+        _t1 = std::chrono::high_resolution_clock::now();
+        _prof("BuildExtraTracked(periodic images)", std::chrono::duration<double>(_t1 - _t0).count());
+        _t0 = std::chrono::high_resolution_clock::now();
+#endif
+    }
     auto _mirrorsResult = MPI_Exchange_sparse_by_rank(mirrorsToSend, MPI_COMM_WORLD, MPI_EXCHANGE_SPARSE_TAG + 1);
 #ifdef TIMING
     _t1 = std::chrono::high_resolution_clock::now();
     _prof("MirrorsExchange", std::chrono::duration<double>(_t1 - _t0).count());
     _t0 = std::chrono::high_resolution_clock::now();
 #endif
+    // Each old point sends every mirror among its neighbors to its new owner, so a mirror that two old cells share (a wall
+    // mirror also touched through a degenerate zero-area face, or a box mirror of two cells), possibly on two old ranks,
+    // arrives more than once: insert each mirror once, over all senders (a repeated point aborts the build).
+    std::set<std::array<double, 3>> seenMirrors;
+    std::vector<PointT> uniqueMirrors;
     for(const auto &[_senderRank, incomingMirrors] : _mirrorsResult)
     {
-        if(this->Norg_ > 0)
+        for(const PointT &mirror : incomingMirrors)
         {
-            this->del_.BuildExtra(incomingMirrors);
-            countMirrors += incomingMirrors.size();
+            // BuildLocalPlane recreated the wall mirrors: a plane build keeps only the in-plane box mirrors
+            if(this->planeMesh_ and mirror.z != 0)
+            {
+                continue;
+            }
+            if(seenMirrors.insert({mirror.x, mirror.y, mirror.z}).second)
+            {
+                uniqueMirrors.push_back(mirror);
+            }
+        }
+    }
+    if(this->Norg_ > 0 && !uniqueMirrors.empty())
+    {
+        if(this->planeMesh_)
+        {
+            this->BuildExtraTracked(uniqueMirrors);
+        }
+        else
+        {
+            this->del_.BuildExtra(uniqueMirrors);
         }
     }
 #ifdef TIMING
@@ -2921,7 +3382,7 @@ void Voronoi3D<PointT>::MockMesh(void)
     _prof("BuildExtra(mirrors)", std::chrono::duration<double>(_t1 - _t0).count());
     _t0 = std::chrono::high_resolution_clock::now();
 #endif
-    for(std::vector<GhostAsk> &asksForSender : askToSend)
+    for(std::vector<MockMeshGhostAsk> &asksForSender : askToSend)
     {
         if(asksForSender.size() > 1)
         {
@@ -2934,7 +3395,7 @@ void Voronoi3D<PointT>::MockMesh(void)
     _prof("BuildAskToSend", std::chrono::duration<double>(_t1 - _t0).count());
     _t0 = std::chrono::high_resolution_clock::now();
 #endif
-    std::vector<std::pair<rank_t, std::vector<GhostAsk>>> whatIshouldSend =
+    std::vector<std::pair<rank_t, std::vector<MockMeshGhostAsk>>> whatIshouldSend =
         MPI_Exchange_sparse_by_rank(askToSend, MPI_COMM_WORLD, MPI_EXCHANGE_SPARSE_TAG + 2);
 #ifdef TIMING
     _t1 = std::chrono::high_resolution_clock::now();
@@ -2945,24 +3406,24 @@ void Voronoi3D<PointT>::MockMesh(void)
 
     std::vector<rank_t> newDuplicatedProcs;
     std::vector<std::vector<size_t>> newDuplicatedPoints;
-    boost::container::flat_map<rank_t, boost::container::flat_set<size_t>> sentToProcessors;
+    boost::container::flat_map<rank_t, boost::container::flat_set<MockMeshGhostAsk>> sentToProcessors;
     boost::container::flat_map<rank_t, size_t> procsToIndices;
 
     for(const auto &[_requestingRank, sendInfo] : whatIshouldSend)
     {
-        for(const auto &[_rank, pointIdx] : sendInfo)
+        for(const MockMeshGhostAsk &ask : sendInfo)
         {
-            if(_rank == rank)
+            if(ask.receiver == rank)
             {
                 continue;
             }
-            auto it = procsToIndices.find(_rank);
+            auto it = procsToIndices.find(ask.receiver);
             size_t idx = newDuplicatedProcs.size();
             if(it == procsToIndices.end())
             {
-                newDuplicatedProcs.push_back(_rank);
+                newDuplicatedProcs.push_back(ask.receiver);
                 newDuplicatedPoints.emplace_back();
-                procsToIndices[_rank] = idx;
+                procsToIndices[ask.receiver] = idx;
             }
             else
             {
@@ -2970,11 +3431,11 @@ void Voronoi3D<PointT>::MockMesh(void)
             }
             std::vector<size_t> &newDuplicatedPointsOfRank = newDuplicatedPoints[idx];
 
-            boost::container::flat_set<size_t> &sentToRank = sentToProcessors[_rank];
-            if(sentToRank.insert(pointIdx).second)
+            boost::container::flat_set<MockMeshGhostAsk> &sentToRank = sentToProcessors[ask.receiver];
+            if(sentToRank.insert(ask).second)
             {
-                whatIShouldSendToRanks[_rank].push_back(new_points[pointIdx]);
-                newDuplicatedPointsOfRank.push_back(pointIdx);
+                whatIShouldSendToRanks[ask.receiver].push_back(new_points[ask.pointIndex] + PointT(ask.imageTx, ask.imageTy, ask.imageTz));
+                newDuplicatedPointsOfRank.push_back(ask.pointIndex);
             }
         }
     }
@@ -3024,7 +3485,14 @@ void Voronoi3D<PointT>::MockMesh(void)
         }
     }
 
-    this->del_.BuildExtra(buildExtra);
+    if((periodic or this->planeMesh_) && !buildExtra.empty())
+    {
+        this->BuildExtraTracked(buildExtra);
+    }
+    else if(!buildExtra.empty())
+    {
+        this->del_.BuildExtra(buildExtra);
+    }
     this->R_.resize(this->del_.tetras_.size());
     ContainerOps::conditional_shrink(this->R_);
     std::fill(this->R_.begin(), this->R_.end(), RADIUS_UNINITIALIZED);
@@ -3042,18 +3510,11 @@ void Voronoi3D<PointT>::MockMesh(void)
     volume_.resize(Norg_);
     ContainerOps::conditional_shrink(volume_);
 
-    this->voronoiFastVerifyMismatches_ = 0;
-    this->voronoiFastVerifyFirstMismatch_.clear();
     if(not new_points.empty())
     {
         // Create Voronoi
         this->BuildVoronoi(order);
     }
-#ifdef MADVORO_WITH_MPI
-    this->CheckVoronoiFastVerify(MPI_COMM_WORLD);
-#else
-    this->CheckVoronoiFastVerifyLocal();
-#endif
 
     this->UpdateCMs();
 #ifdef MADVORO_WITH_MPI
@@ -3077,7 +3538,6 @@ template <typename PointT>
 void Voronoi3D<PointT>::SetLoadBalancer(std::shared_ptr<LoadBalancer<PointT>> loadBalancer)
 {
     assert(this->pointsManager != nullptr);
-    this->SyncWave2BModes();
     this->pointsManager->setLoadBalancer(loadBalancer);
 
     std::vector<PointT> previousPoints = this->allMyPoints;
@@ -3090,6 +3550,10 @@ void Voronoi3D<PointT>::SetLoadBalancer(std::shared_ptr<LoadBalancer<PointT>> lo
 
     PointsExchangeResult<PointT, VoronoiPayload<PointT>> exchangeResult = this->pointsManager->update(previousPoints, this->allPointsWeights, payloads, allIndices, false);
 
+    if(this->HasPeriodicBoundaries())
+    {
+        this->EnsureMyPointsTree();
+    }
     this->allMyPoints = std::move(exchangeResult.newPoints);
     this->radiuses.resize(exchangeResult.newPayloads.size());
     this->all_CM.resize(exchangeResult.newPayloads.size());
@@ -3121,7 +3585,6 @@ void Voronoi3D<PointT>::Rebalance(const std::vector<double> &weights)
         MadVoro::Exception::MadVoroException eo("Voronoi3D<PointT>::Rebalance: pointsManager is nullptr");
         throw eo;
     }
-    this->SyncWave2BModes();
 
     if(weights.size() != this->allMyPoints.size())
     {
@@ -3140,6 +3603,10 @@ void Voronoi3D<PointT>::Rebalance(const std::vector<double> &weights)
 
     PointsExchangeResult<PointT, VoronoiPayload<PointT>> exchangeResult = this->pointsManager->update(previousPoints, weights, payloads, allIndices);
 
+    if(this->HasPeriodicBoundaries())
+    {
+        this->EnsureMyPointsTree();
+    }
     this->allMyPoints = std::move(exchangeResult.newPoints);
     this->radiuses.resize(exchangeResult.newPayloads.size());
     this->all_CM.resize(exchangeResult.newPayloads.size());
@@ -3157,6 +3624,414 @@ void Voronoi3D<PointT>::Rebalance(const std::vector<double> &weights)
 }
 
 #endif // MADVORO_WITH_MPI
+
+template <typename PointT>
+void Voronoi3D<PointT>::SetPeriodicBoundaries(bool x, bool y, bool z)
+{
+    PointT L = this->ur_ - this->ll_;
+    if(x && !(L.x > typename PointT::coord_type(0)))
+    {
+        throw MadVoro::Exception::InvalidArgumentException("SetPeriodicBoundaries: invalid x periodic axis length");
+    }
+    if(y && !(L.y > typename PointT::coord_type(0)))
+    {
+        throw MadVoro::Exception::InvalidArgumentException("SetPeriodicBoundaries: invalid y periodic axis length");
+    }
+    if(z && !(L.z > typename PointT::coord_type(0)))
+    {
+        throw MadVoro::Exception::InvalidArgumentException("SetPeriodicBoundaries: invalid z periodic axis length");
+    }
+    this->periodic_[0] = x;
+    this->periodic_[1] = y;
+    this->periodic_[2] = z;
+}
+
+template <typename PointT>
+void Voronoi3D<PointT>::SetGeneratorPlane(const PointT &normal, double offset)
+{
+    const double length = fastabs(normal);
+    if(!(length > 0))
+    {
+        throw MadVoro::Exception::InvalidArgumentException("SetGeneratorPlane: the normal has zero length");
+    }
+    this->generatorPlaneNormal_ = normal / length;
+    this->generatorPlaneOffset_ = offset / length;
+    this->hasGeneratorPlane_ = true;
+}
+
+template <typename PointT>
+void Voronoi3D<PointT>::SetAlwaysMirroredFaces(const std::vector<size_t> &faces)
+{
+    this->alwaysMirroredFaces_ = faces;
+}
+
+template <typename PointT>
+void Voronoi3D<PointT>::SetPlaneFaces(bool planeFaces)
+{
+    this->planeFaces_ = planeFaces;
+}
+
+template <typename PointT>
+void Voronoi3D<PointT>::SetPlaneMesh(bool planeMesh)
+{
+    this->planeMesh_ = planeMesh;
+    if(planeMesh)
+    {
+        this->planeFaces_ = true;
+    }
+}
+
+/**
+ * Local build of a plane mesh (SetPlaneMesh). The local generators are triangulated in the plane z = 0, followed by their
+ * mirrors across the axis y = 0, which close the cells of the first row: for y >= 0 a mirror is never closer than its
+ * original, so only a cell's own axis mirror bounds it and ghosts need none. Those mirrors stay out of the point store.
+ * The store keeps the layout of a 3D build: the local points, four unused slots where a 3D build keeps its bounding
+ * tetrahedron, then each local point's mirror across the f-th always-mirrored face at N + 4 + f N + k. The wall mirrors are
+ * not triangulated, since every bisector between two in-plane points is vertical.
+*/
+template <typename PointT>
+void Voronoi3D<PointT>::BuildLocalPlane(const std::vector<PointT> &activePoints, std::vector<size_t> &order)
+{
+    if(this->HasPeriodicBoundaries() or this->alwaysMirroredFaces_.size() != 2)
+    {
+        MadVoro::Exception::MadVoroException eo("BuildLocalPlane: a plane mesh needs two always-mirrored faces and no periodicity");
+        eo.addEntry("Always-mirrored faces", this->alwaysMirroredFaces_.size());
+        throw eo;
+    }
+    std::vector<Face3D<PointT>> box;
+    std::vector<PointT> normals;
+    this->InitialBoxBuild(box, normals);
+    const size_t N = activePoints.size();
+    this->del_.points_ = activePoints;
+    const PointT span = this->ur_ - this->ll_;
+    for(size_t i = 0; i < 4; ++i)
+    {
+        this->del_.points_.push_back(this->ur_ + static_cast<double>(10 + i) * span);
+    }
+    for(const size_t &faceIdx : this->alwaysMirroredFaces_)
+    {
+        if(faceIdx >= box.size())
+        {
+            MadVoro::Exception::MadVoroException eo("BuildLocalPlane: always-mirrored face index out of range");
+            eo.addEntry("Face index", faceIdx);
+            eo.addEntry("Number of box faces", box.size());
+            throw eo;
+        }
+        for(const PointT &point : activePoints)
+        {
+            this->del_.points_.push_back(MirrorPoint(box[faceIdx], point));
+        }
+    }
+    this->alwaysMirroredInDelaunay_ = true;
+    if(order.empty() and N > 0)
+    {
+        order = HilbertOrder3D(activePoints);
+    }
+    // In-plane points reach one box size beyond the box (mirrors across its sides) and down to -y_max (axis mirrors)
+    const double width = this->ur_.x - this->ll_.x, height = this->ur_.y - this->ll_.y;
+    this->plane_.Reset(this->ll_.x - width, this->ur_.x + width, this->ll_.y - height - std::abs(this->ur_.y), this->ur_.y + height);
+    for(const size_t &k : order)
+    {
+        this->plane_.Insert(activePoints[k].x, activePoints[k].y, k);
+    }
+    for(const size_t &k : order)
+    {
+        if(activePoints[k].y != 0)
+        {
+            this->plane_.Insert(activePoints[k].x, -activePoints[k].y, k | PLANE_AXIS_MIRROR_LABEL);
+        }
+    }
+}
+
+//! A plane mesh's PointTetras_: the triangles of each local point
+template <typename PointT>
+void Voronoi3D<PointT>::RefreshPlaneIncidence(void)
+{
+    this->PointTetras_.resize(this->Norg_);
+    for(tetra_vec &triangles : this->PointTetras_)
+    {
+        triangles.clear();
+    }
+    const std::vector<typename Delaunay2D<PointT>::Triangle> &triangles = this->plane_.Triangles();
+    for(size_t t = 0; t < triangles.size(); ++t)
+    {
+        for(const size_t &vertex : triangles[t].vertices)
+        {
+            const size_t label = this->plane_.Label(vertex);
+            if(label < this->Norg_)
+            {
+                this->PointTetras_[label].push_back(t);
+            }
+        }
+    }
+}
+
+/**
+ * Builds del_ from the local points. With always-mirrored faces the mirrors of every local point across those faces go
+ * into the same pass, each point followed by its mirrors along the points' Hilbert order. Inserting the mirrors afterwards
+ * into the layer of coplanar wedge generators re-triangulated large regions per mirror (6-15x slower, growing with the
+ * number of points per rank, 2026-10-22 MirrorOrderTest); interleaved, every insertion stays local. The mirrors are
+ * stored after the bounding tetrahedron, as BuildExtra would store them.
+*/
+template <typename PointT>
+void Voronoi3D<PointT>::BuildLocalDelaunay(const std::vector<PointT> &activePoints, std::pair<PointT, PointT> boundingBox, std::vector<size_t> &order)
+{
+    if(this->planeMesh_)
+    {
+        this->BuildLocalPlane(activePoints, order);
+        return;
+    }
+    this->alwaysMirroredInDelaunay_ = false;
+    if(this->alwaysMirroredFaces_.empty() || activePoints.empty())
+    {
+        this->del_.Build(activePoints, boundingBox.second, boundingBox.first, order);
+        return;
+    }
+    std::vector<Face3D<PointT>> box;
+    std::vector<PointT> normals;
+    this->InitialBoxBuild(box, normals);
+    const size_t N = activePoints.size(), faces = this->alwaysMirroredFaces_.size();
+    std::vector<PointT> mirrors;
+    mirrors.reserve(faces * N);
+    for(const size_t &faceIdx : this->alwaysMirroredFaces_)
+    {
+        if(faceIdx >= box.size())
+        {
+            MadVoro::Exception::MadVoroException eo("BuildLocalDelaunay: always-mirrored face index out of range");
+            eo.addEntry("Face index", faceIdx);
+            eo.addEntry("Number of box faces", box.size());
+            throw eo;
+        }
+        for(const PointT &point : activePoints)
+        {
+            mirrors.push_back(MirrorPoint(box[faceIdx], point));
+            const PointT &mirror = mirrors.back();
+            boundingBox.first.x = std::min(boundingBox.first.x, mirror.x);
+            boundingBox.second.x = std::max(boundingBox.second.x, mirror.x);
+            boundingBox.first.y = std::min(boundingBox.first.y, mirror.y);
+            boundingBox.second.y = std::max(boundingBox.second.y, mirror.y);
+            boundingBox.first.z = std::min(boundingBox.first.z, mirror.z);
+            boundingBox.second.z = std::max(boundingBox.second.z, mirror.z);
+        }
+    }
+    if(order.empty())
+    {
+        order = HilbertOrder3D(activePoints);
+    }
+    // Point k is index k, its mirror across the f-th always-mirrored face is index N + f N + k
+    std::vector<size_t> combined;
+    combined.reserve((faces + 1) * N);
+    for(const size_t &k : order)
+    {
+        combined.push_back(k);
+        for(size_t f = 0; f < faces; ++f)
+        {
+            combined.push_back(N + f * N + k);
+        }
+    }
+    this->del_.BuildWithExtras(activePoints, mirrors, boundingBox.second, boundingBox.first, combined);
+    this->alwaysMirroredInDelaunay_ = true;
+}
+
+template <typename PointT>
+std::array<bool, 3> Voronoi3D<PointT>::GetPeriodicBoundaries() const
+{
+    return this->periodic_;
+}
+
+template <typename PointT>
+bool Voronoi3D<PointT>::HasPeriodicBoundaries() const
+{
+    return this->periodic_[0] || this->periodic_[1] || this->periodic_[2];
+}
+
+template <typename PointT>
+void Voronoi3D<PointT>::WrapPeriodicPoint(PointT &p) const
+{
+    if(this->periodic_[0])
+    {
+        p.x = WrapPeriodicScalar<PointT>(p.x, this->ll_.x, this->ur_.x);
+    }
+    if(this->periodic_[1])
+    {
+        p.y = WrapPeriodicScalar<PointT>(p.y, this->ll_.y, this->ur_.y);
+    }
+    if(this->periodic_[2])
+    {
+        p.z = WrapPeriodicScalar<PointT>(p.z, this->ll_.z, this->ur_.z);
+    }
+}
+
+template <typename PointT>
+PointT Voronoi3D<PointT>::WrapPeriodicPoint(const PointT &p) const
+{
+    PointT q = p;
+    WrapPeriodicPoint(q);
+    return q;
+}
+
+template <typename PointT>
+bool Voronoi3D<PointT>::IsPeriodicImage(size_t delaunayIndex) const
+{
+    if(delaunayIndex >= this->periodicImageTranslation_.size())
+    {
+        return false;
+    }
+    const PointT &translation = this->periodicImageTranslation_[delaunayIndex];
+    return translation.x != typename PointT::coord_type(0) || translation.y != typename PointT::coord_type(0) || translation.z != typename PointT::coord_type(0);
+}
+
+template <typename PointT>
+const PointT &Voronoi3D<PointT>::GetPeriodicImageTranslation(size_t delaunayIndex) const
+{
+    static const PointT zero;
+    if(delaunayIndex >= this->periodicImageTranslation_.size())
+    {
+        return zero;
+    }
+    return this->periodicImageTranslation_[delaunayIndex];
+}
+
+template <typename PointT>
+size_t Voronoi3D<PointT>::ResolvePeriodicImageIndex(size_t meshIndex) const
+{
+    if(this->Norg_ == 0 || meshIndex < this->Norg_)
+    {
+        return meshIndex;
+    }
+    if(meshIndex >= this->del_.points_.size() || !this->IsPeriodicImage(meshIndex))
+    {
+        return meshIndex;
+    }
+    if(this->periodicImagePhysical_.size() != this->del_.points_.size())
+    {
+        this->periodicImagePhysical_.assign(this->del_.points_.size(), std::numeric_limits<std::size_t>::max());
+    }
+    if(meshIndex < this->periodicImagePhysical_.size())
+    {
+        std::size_t &cached = this->periodicImagePhysical_[meshIndex];
+        if(cached == std::numeric_limits<std::size_t>::max())
+        {
+            this->EnsureMyPointsTree();
+            PointT unwrapped = this->del_.points_[meshIndex];
+            const PointT &translation = this->periodicImageTranslation_[meshIndex];
+            unwrapped.x -= translation.x;
+            unwrapped.y -= translation.y;
+            unwrapped.z -= translation.z;
+            PointT wrapped = unwrapped;
+            this->WrapPeriodicPoint(wrapped);
+            const size_t candidate = this->myPointsTree->closestPoint(wrapped).getIndex();
+            if(candidate < this->Norg_ &&
+               fastabs(this->del_.points_[candidate] - wrapped) <= 1e-8 * fastabs(this->ur_ - this->ll_))
+            {
+                cached = candidate;
+            }
+            else
+            {
+                cached = meshIndex;
+            }
+        }
+        if(cached < this->Norg_)
+        {
+            return cached;
+        }
+    }
+    return meshIndex;
+}
+
+template <typename PointT>
+bool Voronoi3D<PointT>::IsPeriodicFace(size_t faceIdx) const
+{
+    if(!this->HasPeriodicBoundaries() || faceIdx >= 6)
+    {
+        return false;
+    }
+    int axis = GetBoxFaceAxis(faceIdx);
+    return this->periodic_[axis];
+}
+
+template <typename PointT>
+PointT Voronoi3D<PointT>::InferPeriodicTranslation(const PointT &p) const
+{
+    PointT translation;
+    PointT L = this->ur_ - this->ll_;
+    if(this->periodic_[0])
+    {
+        if(p.x < this->ll_.x)
+        {
+            translation.x = -L.x;
+        }
+        else if(p.x >= this->ur_.x)
+        {
+            translation.x = L.x;
+        }
+    }
+    if(this->periodic_[1])
+    {
+        if(p.y < this->ll_.y)
+        {
+            translation.y = -L.y;
+        }
+        else if(p.y >= this->ur_.y)
+        {
+            translation.y = L.y;
+        }
+    }
+    if(this->periodic_[2])
+    {
+        if(p.z < this->ll_.z)
+        {
+            translation.z = -L.z;
+        }
+        else if(p.z >= this->ur_.z)
+        {
+            translation.z = L.z;
+        }
+    }
+    return translation;
+}
+
+template <typename PointT>
+void Voronoi3D<PointT>::BuildExtraTracked(const std::vector<PointT> &pts)
+{
+    if(this->planeMesh_)
+    {
+        // In-plane points (ghosts, mirrors across the box's sides) go into the triangulation; mirrors across the walls
+        // are only stored
+        const size_t first = this->del_.points_.size();
+        this->del_.points_.insert(this->del_.points_.end(), pts.begin(), pts.end());
+        if(this->HasPeriodicBoundaries())
+        {
+            this->periodicImageTranslation_.resize(this->del_.points_.size(), PointT());
+        }
+        std::vector<size_t> order(pts.size());
+        std::iota(order.begin(), order.end(), 0);
+        if(pts.size() > 64)
+        {
+            order = HilbertOrder3D(pts);
+        }
+        for(const size_t &j : order)
+        {
+            if(pts[j].z == 0)
+            {
+                this->plane_.Insert(pts[j].x, pts[j].y, first + j);
+            }
+        }
+        return;
+    }
+    if(!this->HasPeriodicBoundaries())
+    {
+        this->del_.BuildExtra(pts);
+        return;
+    }
+    const size_t first = this->del_.points_.size();
+    this->del_.BuildExtra(pts);
+    this->periodicImageTranslation_.resize(this->del_.points_.size(), PointT());
+    for(size_t j = 0; j < pts.size(); ++j)
+    {
+        this->periodicImageTranslation_[first + j] = this->InferPeriodicTranslation(pts[j]);
+    }
+}
 
 /**
  * \author Maor Mizrachi
@@ -3205,6 +4080,47 @@ void Voronoi3D<PointT>::UpdateCMs(void)
     double *const TraceSyncBarrier =
         Tracing ? &this->TracePrepare_[Pbt::PrepareField::VorCentroidSyncBarrierS] : nullptr;
     this->SyncPartialBuildData(this->CM_, this->all_CM, TraceSyncBarrier);
+    if(this->HasPeriodicBoundaries())
+    {
+        // SyncPartialBuildData only fills extended points that are registered as active points or that
+        // arrive as MPI ghosts. Repartitioning rebuilds periodic images of local cells outside both of
+        // those sets, so their centroids are still at their default value here and have to be taken
+        // from the pre-image before the periodic shift is applied.
+        std::vector<bool> filledBySync(this->CM_.size(), false);
+        const AllPointsMap &indicesInAllPoints = this->GetIndicesInAllPoints();
+        for(size_t i = this->Norg_; i < this->CM_.size(); ++i)
+        {
+            filledBySync[i] = (indicesInAllPoints.find(i) != indicesInAllPoints.cend());
+        }
+#ifdef MADVORO_WITH_MPI
+        for(const std::vector<size_t> &ghostIndices : this->Nghost_)
+        {
+            for(size_t ghostIndex : ghostIndices)
+            {
+                if(ghostIndex < filledBySync.size())
+                {
+                    filledBySync[ghostIndex] = true;
+                }
+            }
+        }
+#endif // MADVORO_WITH_MPI
+        for(size_t i = this->Norg_; i < this->CM_.size(); ++i)
+        {
+            if(!this->IsPeriodicImage(i))
+            {
+                continue;
+            }
+            if(!filledBySync[i])
+            {
+                const size_t physical = this->ResolvePeriodicImageIndex(i);
+                if(physical < this->Norg_)
+                {
+                    this->CM_[i] = this->CM_[physical];
+                }
+            }
+            this->CM_[i] = this->CM_[i] + this->periodicImageTranslation_[i];
+        }
+    }
     if(Tracing)
     {
         this->TracePrepare_[Pbt::PrepareField::VorCentroidSyncS] += Pbt::Lap(TraceMark);
@@ -3214,7 +4130,6 @@ void Voronoi3D<PointT>::UpdateCMs(void)
 template <typename PointT>
 void Voronoi3D<PointT>::UpdateRadiuses(const std::vector<PointT> &points)
 {
-    const int FlatMode = MadVoro::GetFlatLocalTreeMode();
     size_t const N = this->indicesInAllMyPoints.size();
     for(const std::pair<size_t, size_t> &indices : this->indicesInAllMyPoints)
     {
@@ -3226,34 +4141,8 @@ void Voronoi3D<PointT>::UpdateRadiuses(const std::vector<PointT> &points)
             // point does not have a radius from a previous timestep. Initialize a radius
             if(N > 1)
             {
-                if(FlatMode == 1)
-                {
-                    this->radiuses[pointIndexAmongAll] =
-                        this->flatAllMyPointsTree_->ClosestPointDistance(point, false);
-                }
-                else if(FlatMode == 2)
-                {
-                    const double RefDist = this->allMyPointsTree->closestPointDistance(point, false);
-                    const double FastDist = this->flatAllMyPointsTree_->ClosestPointDistance(point, false);
-                    if(std::memcmp(&RefDist, &FastDist, sizeof(double)) != 0)
-                    {
-                        if(this->flatLocalTreeVerifyMismatches_ == 0)
-                        {
-                            std::ostringstream text;
-                            text.precision(17);
-                            text << "UpdateRadiuses closestPointDistance mismatch point="
-                                 << pointIndexAmongAll << " fast=" << FastDist << " ref=" << RefDist;
-                            this->flatLocalTreeVerifyFirstMismatch_ = text.str();
-                        }
-                        ++this->flatLocalTreeVerifyMismatches_;
-                    }
-                    this->radiuses[pointIndexAmongAll] = RefDist;
-                }
-                else
-                {
-                    this->radiuses[pointIndexAmongAll] =
-                        this->allMyPointsTree->closestPointDistance(point, false); // todo second closest
-                }
+                this->radiuses[pointIndexAmongAll] =
+                    this->flatAllMyPointsTree_->ClosestPointDistance(point, false);
             }
             else
             {
@@ -3266,14 +4155,7 @@ void Voronoi3D<PointT>::UpdateRadiuses(const std::vector<PointT> &points)
 template <typename PointT>
 void Voronoi3D<PointT>::UpdateRangeFinder()
 {
-    if(MadVoro::GetFlatLocalTreeMode() == 1)
-    {
-        this->rangeFinder = this->flatAllMyPointsTree_;
-    }
-    else
-    {
-        this->rangeFinder = std::make_shared<OctTreeFinder<PointT>>(this->allMyPointsTree.get(), this->allMyPoints);
-    }
+    this->rangeFinder = this->flatAllMyPointsTree_;
     // if(this->rangeFinder.get() == nullptr)
     // {
     //     //BruteForceFinder rangeFinder(this->del_.points_.begin(), this->del_.points_.begin() + this->Norg_);
@@ -3355,12 +4237,12 @@ std::pair<std::vector<SmallRangeQueryData<PointT>>, std::vector<BigRangeQueryDat
 
             for(const size_t &tetraIdx : this->PointTetras_[pointIdx])
             {
-                if(not this->del_.tetras_[tetraIdx].checkBig)
+                if(not this->SimplexCheckBig(tetraIdx))
                 {
                     continue; // tetra does not need to be checked
                 }
-                const PointT &center = this->tetra_centers_[tetraIdx];
-                double radius = this->GetRadius(tetraIdx);
+                const PointT center = this->GetSearchCenter(tetraIdx);
+                double radius = this->GetSearchRadius(tetraIdx, point);
                 // from each big tetrahedron, ask each one of the intersecting ranks to give us the closest point it has to our point
                 // for a large point queries, if the iteration number is 2, we ask only the near ranks to give their closest point.
                 // From the 3rd iteration, we ask all the intersecting ranks to give their closest point.
@@ -3407,7 +4289,7 @@ std::pair<std::vector<SmallRangeQueryData<PointT>>, std::vector<BigRangeQueryDat
 
     for(const size_t &tetraIdx : tetraToCancel)
     {
-        this->del_.tetras_[tetraIdx].checkBig = false;
+        this->ClearSimplexCheckBig(tetraIdx);
     }
     return {smallQueries, bigQueries};
 }
@@ -3443,113 +4325,56 @@ void Voronoi3D<PointT>::BringSelfGhostPoints(const std::vector<BigRangeQueryData
                                         BigRangeAgent<PointT> &bigRangeAgent, SmallRangeAgent<PointT> &smallRangeAgent,
                                         boost::container::flat_map<size_t, size_t> &numOfResultsForBigPoints,
                                         boost::container::flat_map<size_t, size_t> &numOfResultsForSmallPoints,
-                                        std::unordered_set<size_t> &selfIgnorePoints,
-                                        PartialBuildTraceDetail::RoundRecord *TraceRound,
-                                        MadVoro::DensePointBitset *selfIgnoreBitset,
-                                        std::vector<size_t> *selfQueryScratch,
-                                        int flatLocalTreeMode)
+                                        std::array<MadVoro::DensePointBitset, NUM_IMAGE_CODES> &selfIgnoreBitsets,
+                                        std::vector<size_t> &selfQueryScratch,
+                                        PartialBuildTraceDetail::RoundRecord *TraceRound)
 {
     std::chrono::high_resolution_clock::time_point start1, end1, start2, end2, start3, end3;
 
     std::vector<PointT> newPoints;
-    const bool useFlatSelf = (flatLocalTreeMode != 0) && (selfIgnoreBitset != nullptr) && (selfQueryScratch != nullptr);
     {
         start1 = std::chrono::high_resolution_clock::now();
-        if(useFlatSelf)
+        for(const SmallRangeQueryData<PointT> &query : smallQueries)
         {
-            for(const SmallRangeQueryData<PointT> &query : smallQueries)
+            const int code = ImageCode(query.imageTranslation);
+            smallRangeAgent.selfAnswerBitset(
+                query, selfIgnoreBitsets, this->allMyPoints.size(), selfQueryScratch);
+            for(const size_t pointIdxInAll : selfQueryScratch)
             {
-                if(flatLocalTreeMode == 1)
-                {
-                    smallRangeAgent.selfAnswerBitset(query, *selfIgnoreBitset, *selfQueryScratch);
-                }
-                else
-                {
-                    smallRangeAgent.selfAnswerVerified(query, selfIgnorePoints, *selfIgnoreBitset, *selfQueryScratch);
-                }
-                for(const size_t pointIdxInAll : *selfQueryScratch)
-                {
-                    const size_t localPointIdx = this->del_.points_.size() + newPoints.size();
-                    this->indicesInAllMyPoints[localPointIdx] = pointIdxInAll;
-                    this->indicesInInputPoints[localPointIdx] =
-                        this->allMyPointInputIndices.at(pointIdxInAll);
-                    newPoints.push_back(this->allMyPoints[pointIdxInAll]);
-                }
-                numOfResultsForSmallPoints[query.pointIdx] = selfQueryScratch->size();
+                const size_t localPointIdx = this->del_.points_.size() + newPoints.size();
+                this->indicesInAllMyPoints[localPointIdx] = pointIdxInAll;
+                this->indicesInInputPoints[localPointIdx] =
+                    this->allMyPointInputIndices.at(pointIdxInAll);
+                const PointT &pt = this->allMyPoints[pointIdxInAll];
+                newPoints.push_back((code == ZERO_IMAGE_CODE) ? pt : (pt + query.imageTranslation));
             }
-        }
-        else
-        {
-            std::vector<std::vector<size_t>> selfSmallQueriesAnswers =
-                smallRangeAgent.selfBatchAnswer(smallQueries, selfIgnorePoints);
-            size_t i = 0;
-            for(const std::vector<size_t> &newSmallQueriesPoints : selfSmallQueriesAnswers)
-            {
-                const SmallRangeQueryData<PointT> &query = smallQueries[i];
-                for(const size_t &pointIdxInAll : newSmallQueriesPoints)
-                {
-                    const size_t localPointIdx = this->del_.points_.size() + newPoints.size();
-                    this->indicesInAllMyPoints[localPointIdx] = pointIdxInAll;
-                    this->indicesInInputPoints[localPointIdx] =
-                        this->allMyPointInputIndices.at(pointIdxInAll);
-                    newPoints.push_back(this->allMyPoints[pointIdxInAll]);
-                }
-                numOfResultsForSmallPoints[query.pointIdx] = newSmallQueriesPoints.size();
-                i++;
-            }
+            numOfResultsForSmallPoints[query.pointIdx] += selfQueryScratch.size();
         }
         end1 = std::chrono::high_resolution_clock::now();
     }
     {
         start2 = std::chrono::high_resolution_clock::now();
-        if(useFlatSelf)
+        for(const BigRangeQueryData<PointT> &query : bigQueries)
         {
-            for(const BigRangeQueryData<PointT> &query : bigQueries)
+            const int code = ImageCode(query.imageTranslation);
+            bigRangeAgent.selfAnswerBitset(
+                query, selfIgnoreBitsets, this->allMyPoints.size(), selfQueryScratch);
+            for(const size_t pointIdxInAll : selfQueryScratch)
             {
-                if(flatLocalTreeMode == 1)
-                {
-                    bigRangeAgent.selfAnswerBitset(query, *selfIgnoreBitset, *selfQueryScratch);
-                }
-                else
-                {
-                    bigRangeAgent.selfAnswerVerified(query, selfIgnorePoints, *selfIgnoreBitset, *selfQueryScratch);
-                }
-                for(const size_t pointIdxInAll : *selfQueryScratch)
-                {
-                    const size_t localPointIdx = this->del_.points_.size() + newPoints.size();
-                    this->indicesInAllMyPoints[localPointIdx] = pointIdxInAll;
-                    this->indicesInInputPoints[localPointIdx] =
-                        this->allMyPointInputIndices.at(pointIdxInAll);
-                    newPoints.push_back(this->allMyPoints[pointIdxInAll]);
-                }
-                numOfResultsForBigPoints[query.pointIdx] = selfQueryScratch->size();
+                const size_t localPointIdx = this->del_.points_.size() + newPoints.size();
+                this->indicesInAllMyPoints[localPointIdx] = pointIdxInAll;
+                this->indicesInInputPoints[localPointIdx] =
+                    this->allMyPointInputIndices.at(pointIdxInAll);
+                const PointT &pt = this->allMyPoints[pointIdxInAll];
+                newPoints.push_back((code == ZERO_IMAGE_CODE) ? pt : (pt + query.imageTranslation));
             }
-        }
-        else
-        {
-            std::vector<std::vector<size_t>> selfBigQueriesAnswers =
-                bigRangeAgent.selfBatchAnswer(bigQueries, selfIgnorePoints);
-            size_t i = 0;
-            for(const std::vector<size_t> &newBigQueriesPoints : selfBigQueriesAnswers)
-            {
-                const BigRangeQueryData<PointT> &query = bigQueries[i];
-                for(const size_t &pointIdxInAll : newBigQueriesPoints)
-                {
-                    const size_t localPointIdx = this->del_.points_.size() + newPoints.size();
-                    this->indicesInAllMyPoints[localPointIdx] = pointIdxInAll;
-                    this->indicesInInputPoints[localPointIdx] =
-                        this->allMyPointInputIndices.at(pointIdxInAll);
-                    newPoints.push_back(this->allMyPoints[pointIdxInAll]);
-                }
-                numOfResultsForBigPoints[query.pointIdx] = newBigQueriesPoints.size();
-                i++;
-            }
+            numOfResultsForBigPoints[query.pointIdx] += selfQueryScratch.size();
         }
         end2 = std::chrono::high_resolution_clock::now();
     }
 
     start3 = std::chrono::high_resolution_clock::now();
-    this->del_.BuildExtra(newPoints);
+    this->BuildExtraTracked(newPoints);
     end3 = std::chrono::high_resolution_clock::now();
     if(TraceRound != nullptr)
     {
@@ -3637,7 +4462,7 @@ template <typename PointT>
             {
                 TracePeerMapEnd = Pbt::Clock::now();
             }
-            this->del_.BuildExtra(newPoints);
+            this->BuildExtraTracked(newPoints);
             end1 = std::chrono::high_resolution_clock::now();
             if(TraceRound != nullptr)
             {
@@ -3686,7 +4511,7 @@ template <typename PointT>
             {
                 TracePeerMapEnd = Pbt::Clock::now();
             }
-            this->del_.BuildExtra(newPoints);
+            this->BuildExtraTracked(newPoints);
             end2 = std::chrono::high_resolution_clock::now();
             if(TraceRound != nullptr)
             {
@@ -3747,7 +4572,7 @@ Voronoi3D<PointT>::DetermineNextIterationPoints(size_t iterations,
         }
         else
         {
-            double maxRadius = this->GetMaxRadius(pointIdxInBuild);
+            double maxRadius = this->GetMaxSearchRadius(pointIdxInBuild);
 
             if(currentRadiuses[pointIdxInBuild] < 2 * maxRadius)
             {
@@ -3791,8 +4616,6 @@ template <typename PointT>
     void Voronoi3D<PointT>::BringGhostPointsToBuild()
 #endif // MADVORO_WITH_MPI
 {
-    this->SyncWave2BModes();
-    const int FlatLocalTreeMode = MadVoro::GetFlatLocalTreeMode();
     int rank = 0, size = 1;
     #ifdef MADVORO_WITH_MPI
     const bool serialMode = (this->pointsManager == nullptr); // TODO: fix - wrong!
@@ -3825,6 +4648,12 @@ template <typename PointT>
     std::vector<Face3D<PointT>> box;
     std::vector<PointT> normals;
     this->InitialBoxBuild(box, normals);
+
+    this->periodicImageTranslation_.clear();
+    if(this->HasPeriodicBoundaries())
+    {
+        this->periodicImageTranslation_.resize(this->del_.points_.size(), PointT());
+    }
     
     boost::container::flat_set<size_t> smallPoints; // indices of 'small' points
     boost::container::flat_set<size_t> largePoints; // indices of 'large' points
@@ -3849,10 +4678,28 @@ template <typename PointT>
         currentRadiuses[pointIndexInBuild] = this->radiuses[pointIndexInAll];
     }
 
+    if(this->hasGeneratorPlane_)
+    {
+        // The in-plane search circles (GetSearchRadius) are only valid for generators on the plane
+        const double tolerance = 1e-12 * fastabs(this->ur_ - this->ll_);
+        for(const std::pair<size_t, size_t> &indices : this->indicesInAllMyPoints)
+        {
+            const PointT &point = this->del_.points_[indices.first];
+            const double distance = ScalarProd(point, this->generatorPlaneNormal_) - this->generatorPlaneOffset_;
+            if(std::abs(distance) > tolerance)
+            {
+                MadVoro::Exception::MadVoroException eo("BringGhostPointsToBuild: a generator is off the generator plane (SetGeneratorPlane)");
+                eo.addEntry("Point", point);
+                eo.addEntry("Distance from the plane", distance);
+                throw eo;
+            }
+        }
+    }
+
     #ifdef MADVORO_WITH_MPI
     std::vector<int> alreadyRecvProcs;
     std::optional<SentPointsContainer> optPointsContainer;
-    if (!serialMode)
+    if(not serialMode and not this->HasPeriodicBoundaries())
     {
         if(Tracing)
         {
@@ -3880,21 +4727,13 @@ template <typename PointT>
             }
         }
         this->SetGhostArray(alreadyRecvProcs, alreadyRecvPoints2);
-        this->del_.BuildExtra(ghostPointsFromLastBuild);
+        this->BuildExtraTracked(ghostPointsFromLastBuild);
         this->R_.resize(this->del_.tetras_.size(), RADIUS_UNINITIALIZED);
         ContainerOps::conditional_shrink(this->R_);
         this->tetra_centers_.resize(this->R_.size());
         ContainerOps::conditional_shrink(this->tetra_centers_);
         this->bigtet_ = SetPointTetras();
-        if(FlatLocalTreeMode == 0)
-        {
-            optPointsContainer.emplace(alreadySentProcs, alreadySentPoints2);
-        }
-        else
-        {
-            optPointsContainer.emplace(alreadySentProcs, alreadySentPoints2,
-                                       this->allMyPoints.size(), FlatLocalTreeMode == 2);
-        }
+        optPointsContainer.emplace(alreadySentProcs, alreadySentPoints2, this->allMyPoints.size());
         if(Tracing)
         {
             this->TracePrepare_[Pbt::PrepareField::GhostInitialInsertS] += Pbt::Lap(TraceMark);
@@ -3902,42 +4741,33 @@ template <typename PointT>
     }
     else
     {
-        if(FlatLocalTreeMode == 0)
-        {
-            optPointsContainer.emplace(); // empty container for serial mode
-        }
-        else
-        {
-            optPointsContainer.emplace(std::vector<int>(), std::vector<std::vector<size_t>>(),
-                                       this->allMyPoints.size(), FlatLocalTreeMode == 2);
-        }
+        optPointsContainer.emplace(std::vector<int>(), std::vector<std::vector<size_t>>(),
+                                   this->allMyPoints.size());
     }
     SentPointsContainer &pointsContainer = *optPointsContainer;
 
-    // In serial mode: envAgent is null (safe -- only used by talk agent for remote queries,
-    // which never fire since sendToSelf=false and size=1).
+    // In serial or single-rank builds (e.g. BuildPartially on MPI_COMM_SELF): envAgent may be null
+    // (safe -- only used by talk agent for remote queries, which never fire when sendToSelf=false and size=1).
     const std::shared_ptr<EnvironmentAgent<PointT>> envAgent = serialMode ? nullptr : this->pointsManager->getEnvironmentAgent();
+    if(!serialMode && size > 1 && !envAgent)
+    {
+        throw MadVoro::Exception::MadVoroException("BringGhostPointsToBuild: environment agent is null");
+    }
     const MPI_Comm &agentComm = serialMode ? MPI_COMM_SELF : comm;
     // Batch records for the agents (diagnostics), allocated only when tracing and declared before the agents, which
     // keep pointers to them until they are destroyed.
     std::unique_ptr<QueryBatchTrace> BigBatchTrace = Tracing ? std::make_unique<QueryBatchTrace>() : nullptr;
     std::unique_ptr<QueryBatchTrace> SmallBatchTrace = Tracing ? std::make_unique<QueryBatchTrace>() : nullptr;
-    const MadVoro::FlatOctTreeFinder<PointT> *flatFinderPtr =
-        (FlatLocalTreeMode != 0) ? this->flatAllMyPointsTree_.get() : nullptr;
-    BigRangeAgent<PointT> bigRangeAgent(this->rangeFinder.get(), envAgent, pointsContainer, agentComm,
-                                        flatFinderPtr, FlatLocalTreeMode);
-    SmallRangeAgent<PointT> smallRangeAgent(this->rangeFinder.get(), envAgent, pointsContainer, agentComm,
-                                            flatFinderPtr, FlatLocalTreeMode);
+    BigRangeAgent<PointT> bigRangeAgent(envAgent, pointsContainer, this->flatAllMyPointsTree_.get(), agentComm);
+    SmallRangeAgent<PointT> smallRangeAgent(envAgent, pointsContainer, this->flatAllMyPointsTree_.get(), agentComm);
     if(Tracing)
     {
         bigRangeAgent.SetBatchTrace(BigBatchTrace.get());
         smallRangeAgent.SetBatchTrace(SmallBatchTrace.get());
     }
 #else // MADVORO_WITH_MPI
-    const MadVoro::FlatOctTreeFinder<PointT> *flatFinderPtr =
-        (FlatLocalTreeMode != 0) ? this->flatAllMyPointsTree_.get() : nullptr;
-    BigRangeAgent<PointT> bigRangeAgent(this->rangeFinder.get(), flatFinderPtr, FlatLocalTreeMode);
-    SmallRangeAgent<PointT> smallRangeAgent(this->rangeFinder.get(), flatFinderPtr, FlatLocalTreeMode);
+    BigRangeAgent<PointT> bigRangeAgent(this->flatAllMyPointsTree_.get());
+    SmallRangeAgent<PointT> smallRangeAgent(this->flatAllMyPointsTree_.get());
 #endif // MADVORO_WITH_MPI
 
 
@@ -3954,26 +4784,56 @@ template <typename PointT>
     // Use a set for O(1) lookup instead of O(n) linear search in the loop
     std::set<std::pair<size_t, size_t>> allMirroredSet;
 
-    size_t iterations = 0;
-
-    bool considerOwnPoints = (size == 1) or (this->Norg_ != this->allMyPoints.size()); // there are points which we ignore in this step, so we have, in the range searching, communicate with us as well
-    std::unordered_set<size_t> selfIgnorePoints;
-    MadVoro::DensePointBitset selfIgnoreBitset;
-    std::vector<size_t> selfQueryScratch;
-    if(FlatLocalTreeMode != 1)
+    // Every local point needs its mirrors across the always-mirrored faces (SetAlwaysMirroredFaces) whatever its search
+    // sphere, and with a generator plane the sphere need not reach those faces. BuildLocalDelaunay normally inserted them
+    // together with the local points: record them so the search does not mirror them again, or insert them now if not.
+    if(not this->alwaysMirroredFaces_.empty())
     {
-        for(const std::pair<size_t, size_t> &indices : this->indicesInAllMyPoints)
+        const bool insertNow = not this->alwaysMirroredInDelaunay_;
+        std::vector<PointT> mirrors;
+        if(insertNow)
         {
-            selfIgnorePoints.insert(indices.second);
+            mirrors.reserve(this->alwaysMirroredFaces_.size() * this->indicesInAllMyPoints.size());
+        }
+        for(const size_t &faceIdx : this->alwaysMirroredFaces_)
+        {
+            if(faceIdx >= box.size())
+            {
+                MadVoro::Exception::MadVoroException eo("BringGhostPointsToBuild: always-mirrored face index out of range");
+                eo.addEntry("Face index", faceIdx);
+                eo.addEntry("Number of box faces", box.size());
+                throw eo;
+            }
+            for(const std::pair<size_t, size_t> &indices : this->indicesInAllMyPoints)
+            {
+                allMirroredSet.insert(std::make_pair(faceIdx, indices.first));
+                if(insertNow)
+                {
+                    mirrors.push_back(MirrorPoint(box[faceIdx], this->del_.points_[indices.first]));
+                }
+            }
+        }
+        if(insertNow)
+        {
+            this->BuildExtraTracked(mirrors);
+            this->R_.resize(this->del_.tetras_.size(), RADIUS_UNINITIALIZED);
+            ContainerOps::conditional_shrink(this->R_);
+            this->tetra_centers_.resize(this->R_.size());
+            ContainerOps::conditional_shrink(this->tetra_centers_);
+            this->bigtet_ = SetPointTetras();
         }
     }
-    if(FlatLocalTreeMode != 0)
+
+    size_t iterations = 0;
+
+    bool considerOwnPoints =
+        (size == 1) or (this->Norg_ != this->allMyPoints.size()) or this->HasPeriodicBoundaries();
+    std::array<MadVoro::DensePointBitset, NUM_IMAGE_CODES> selfIgnoreBitsets;
+    std::vector<size_t> selfQueryScratch;
+    selfIgnoreBitsets[ZERO_IMAGE_CODE].Reset(this->allMyPoints.size());
+    for(const std::pair<size_t, size_t> &indices : this->indicesInAllMyPoints)
     {
-        selfIgnoreBitset.Reset(this->allMyPoints.size());
-        for(const std::pair<size_t, size_t> &indices : this->indicesInAllMyPoints)
-        {
-            selfIgnoreBitset.Set(indices.second);
-        }
+        selfIgnoreBitsets[ZERO_IMAGE_CODE].Set(indices.second);
     }
 
     // Per-round diagnostics: filled only when tracing (left unset otherwise), appended at the end of each round.
@@ -4036,6 +4896,33 @@ template <typename PointT>
         std::vector<std::pair<size_t, size_t>> mirroredPoints = MirrorPoints(smallQueries, box, normals);
         std::vector<std::pair<size_t, size_t>> moreMirroredPoints = MirrorPoints(bigQueries, box, normals);
         mirroredPoints.insert(mirroredPoints.end(), moreMirroredPoints.begin(), moreMirroredPoints.end());
+        if(this->HasPeriodicBoundaries())
+        {
+            std::vector<std::pair<size_t, size_t>> filteredMirrors;
+            filteredMirrors.reserve(mirroredPoints.size());
+            for(const std::pair<size_t, size_t> &mirrorPair : mirroredPoints)
+            {
+                if(!this->IsPeriodicFace(mirrorPair.first))
+                {
+                    filteredMirrors.push_back(mirrorPair);
+                }
+            }
+            mirroredPoints = std::move(filteredMirrors);
+            std::vector<SmallRangeQueryData<PointT>> expandedSmallQueries;
+            std::vector<BigRangeQueryData<PointT>> expandedBigQueries;
+            ExpandPeriodicQueries(smallQueries, this->periodic_, this->ll_, this->ur_, expandedSmallQueries);
+            ExpandPeriodicQueries(bigQueries, this->periodic_, this->ll_, this->ur_, expandedBigQueries);
+            smallQueries = std::move(expandedSmallQueries);
+            bigQueries = std::move(expandedBigQueries);
+        }
+        for(const SmallRangeQueryData<PointT> &query : smallQueries)
+        {
+            numOfResultsForSmallPoints[query.pointIdx] = 0;
+        }
+        for(const BigRangeQueryData<PointT> &query : bigQueries)
+        {
+            numOfResultsForBigPoints[query.pointIdx] = 0;
+        }
         VORONOI_TIMING(end1);
         if(Tracing)
         {
@@ -4068,8 +4955,7 @@ template <typename PointT>
         if(considerOwnPoints)
         {
             this->BringSelfGhostPoints(bigQueries, smallQueries, bigRangeAgent, smallRangeAgent, numOfResultsForBigPoints,
-                                       numOfResultsForSmallPoints, selfIgnorePoints, RoundTrace,
-                                       &selfIgnoreBitset, &selfQueryScratch, FlatLocalTreeMode);
+                                       numOfResultsForSmallPoints, selfIgnoreBitsets, selfQueryScratch, RoundTrace);
         }
 
         #ifdef MADVORO_WITH_MPI
@@ -4117,7 +5003,7 @@ template <typename PointT>
                 newPoints.push_back(MirrorPoint(box[pairFacePoint.first], this->del_.points_[pairFacePoint.second]));
             }
         }
-        this->del_.BuildExtra(newPoints);
+        this->BuildExtraTracked(newPoints);
         auto end2 = std::chrono::high_resolution_clock::now();
 
         #ifdef TIMING
@@ -4222,82 +5108,9 @@ template <typename PointT>
     }
 
     auto end = std::chrono::high_resolution_clock::now();
-    #ifdef MADVORO_WITH_MPI
-    if(!serialMode and bigRangeAgent.GetTalkAgent().GetRestrictedMode() == 2)
-    {
-        // Mode 2 of the restricted closest-rank lookup: one reduction decides, and on a difference every rank throws.
-        unsigned long long VerifyMismatches = static_cast<unsigned long long>(bigRangeAgent.GetTalkAgent().GetVerifyMismatches());
-        unsigned long long VerifyLocal = VerifyMismatches;
-        MPI_Allreduce(MPI_IN_PLACE, &VerifyMismatches, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm);
-        if(VerifyMismatches != 0)
-        {
-            std::ostringstream VerifyText;
-            VerifyText << "MADVORO_CLOSEST_RANKS_VERIFY_MISMATCH total=" << VerifyMismatches << " rank=" << rank << " local=" << VerifyLocal;
-            if(VerifyLocal != 0)
-            {
-                VerifyText << " first: " << bigRangeAgent.GetTalkAgent().GetVerifyFirstMismatch();
-            }
-            // One example, from the lowest rank that found a difference.
-            int VerifyFirstRank = (VerifyLocal != 0) ? rank : size;
-            MPI_Allreduce(MPI_IN_PLACE, &VerifyFirstRank, 1, MPI_INT, MPI_MIN, comm);
-            if(rank == VerifyFirstRank)
-            {
-                std::cerr << VerifyText.str() << std::endl;
-            }
-            throw MadVoro::Exception::ClosestRanksVerifyError(VerifyText.str());
-        }
-    }
-    #endif // MADVORO_WITH_MPI
-    if(FlatLocalTreeMode == 2)
-    {
-        unsigned long long FlatVerifyLocal = static_cast<unsigned long long>(
-            this->flatLocalTreeVerifyMismatches_ +
-            smallRangeAgent.GetFlatTreeVerifyMismatches() +
-            bigRangeAgent.GetFlatTreeVerifyMismatches());
-        unsigned long long FlatVerifyTotal = FlatVerifyLocal;
-        #ifdef MADVORO_WITH_MPI
-        if(!serialMode)
-        {
-            MPI_Allreduce(MPI_IN_PLACE, &FlatVerifyTotal, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm);
-        }
-        #endif // MADVORO_WITH_MPI
-        if(FlatVerifyTotal != 0)
-        {
-            std::ostringstream VerifyText;
-            VerifyText << "MADVORO_FLAT_LOCAL_TREE_VERIFY_MISMATCH total=" << FlatVerifyTotal
-                       << " rank=" << rank << " local=" << FlatVerifyLocal;
-            if(FlatVerifyLocal != 0)
-            {
-                const std::string &First =
-                    !this->flatLocalTreeVerifyFirstMismatch_.empty()
-                        ? this->flatLocalTreeVerifyFirstMismatch_
-                        : (!smallRangeAgent.GetFlatTreeVerifyFirstMismatch().empty()
-                               ? smallRangeAgent.GetFlatTreeVerifyFirstMismatch()
-                               : bigRangeAgent.GetFlatTreeVerifyFirstMismatch());
-                VerifyText << " first: " << First;
-            }
-            #ifdef MADVORO_WITH_MPI
-            if(!serialMode)
-            {
-                int VerifyFirstRank = (FlatVerifyLocal != 0) ? rank : size;
-                MPI_Allreduce(MPI_IN_PLACE, &VerifyFirstRank, 1, MPI_INT, MPI_MIN, comm);
-                if(rank == VerifyFirstRank)
-                {
-                    std::cerr << VerifyText.str() << std::endl;
-                }
-            }
-            else
-            #endif // MADVORO_WITH_MPI
-            {
-                std::cerr << VerifyText.str() << std::endl;
-            }
-            throw MadVoro::Exception::MadVoroVerifyError(VerifyText.str());
-        }
-    }
     if(Tracing)
     {
         #ifdef MADVORO_WITH_MPI
-        this->TracePrepare_[Pbt::PrepareField::ClosestRanksMode] = static_cast<double>(bigRangeAgent.GetTalkAgent().GetRestrictedMode());
         this->TracePrepare_[Pbt::PrepareField::RoutingLeaves] = static_cast<double>(bigRangeAgent.GetTalkAgent().GetIndexedLeafCount());
         #endif // MADVORO_WITH_MPI
         this->TracePrepare_[Pbt::PrepareField::GhostLoopS] += Pbt::Seconds(end - start);
@@ -4439,6 +5252,43 @@ std::pair<PointT, PointT> Voronoi3D<PointT>::GetBoxCoordinates(void) const
 }
 
 template <typename PointT>
+void Voronoi3D<PointT>::ShrinkToFit(void)
+{
+    PointTetras_.shrink_to_fit();
+    R_.shrink_to_fit();
+    tetra_centers_.shrink_to_fit();
+    FacesInCell_.shrink_to_fit();
+    PointsInFace_.shrink_to_fit();
+    FaceNeighbors_.shrink_to_fit();
+    all_CM.shrink_to_fit();
+    CM_.shrink_to_fit();
+    Face_CM_.shrink_to_fit();
+    volume_.shrink_to_fit();
+    area_.shrink_to_fit();
+    allMyPoints.shrink_to_fit();
+    allPointsWeights.shrink_to_fit();
+    radiuses.shrink_to_fit();
+    allMyPointInputIndices.shrink_to_fit();
+    periodicImageTranslation_.shrink_to_fit();
+    periodicImagePhysical_.shrink_to_fit();
+    del_.ShrinkToFit();
+#ifdef MADVORO_WITH_MPI
+    sentprocs_.shrink_to_fit();
+    for(auto &v : sentpoints_) v.shrink_to_fit();
+    sentpoints_.shrink_to_fit();
+    duplicatedprocs_.shrink_to_fit();
+    for(auto &v : duplicated_points_) v.shrink_to_fit();
+    duplicated_points_.shrink_to_fit();
+    real_duplicated_proc.shrink_to_fit();
+    for(auto &v : real_duplicated_points) v.shrink_to_fit();
+    real_duplicated_points.shrink_to_fit();
+    for(auto &v : Nghost_) v.shrink_to_fit();
+    Nghost_.shrink_to_fit();
+    self_index_.shrink_to_fit();
+#endif
+}
+
+template <typename PointT>
 void Voronoi3D<PointT>::ReleaseMemory(void)
 {
     ContainerOps::release_container_memory(PointTetras_);
@@ -4459,6 +5309,8 @@ void Voronoi3D<PointT>::ReleaseMemory(void)
     ContainerOps::release_container_memory(indicesInAllMyPoints);
     ContainerOps::release_container_memory(indicesInInputPoints);
     ContainerOps::release_container_memory(allMyPointInputIndices);
+    ContainerOps::release_container_memory(periodicImageTranslation_);
+    ContainerOps::release_container_memory(periodicImagePhysical_);
     del_.ReleaseMemory();
     flatAllMyPointsTree_.reset();
     myPointsTreeLazyPending_ = false;
@@ -4477,8 +5329,11 @@ void Voronoi3D<PointT>::ReleaseMemory(void)
 template <typename PointT>
 void Voronoi3D<PointT>::BuildNoBox(vector<PointT> const &points, vector<vector<PointT>> const &ghosts, vector<size_t> toduplicate)
 {
+    if(this->planeMesh_)
+    {
+        throw MadVoro::Exception::MadVoroException("BuildNoBox: not available for a plane mesh (SetPlaneMesh)");
+    }
     assert(points.size() > 0);
-    this->SyncWave2BModes();
     // Clear data
     PointTetras_.clear();
     R_.clear();
@@ -4535,10 +5390,7 @@ void Voronoi3D<PointT>::BuildNoBox(vector<PointT> const &points, vector<vector<P
     volume_.resize(Norg_, 0);
     ContainerOps::conditional_shrink(volume_);
     // Create Voronoi
-    this->voronoiFastVerifyMismatches_ = 0;
-    this->voronoiFastVerifyFirstMismatch_.clear();
     BuildVoronoi(order);
-    this->CheckVoronoiFastVerifyLocal();
 
     CalcAllCM();
     CM_.resize(del_.points_.size());
@@ -4650,7 +5502,7 @@ void Voronoi3D<PointT>::BuildPartially(const std::vector<PointT> &allPoints, con
         // order = HilbertOrder3D(activePoints);
         
         // initial build for the points
-        this->del_.Build(activePoints, bounding_box.second, bounding_box.first, order);    
+        this->BuildLocalDelaunay(activePoints, bounding_box, order);
     }        
     // updates the radiuses array of the tetrahedra, as well as the lists for each point what tetras it belongs to
     this->R_.resize(this->del_.tetras_.size());
@@ -4665,74 +5517,13 @@ void Voronoi3D<PointT>::BuildPartially(const std::vector<PointT> &allPoints, con
         std::cout << "Time for initial build: " << std::chrono::duration<double>(end - start).count() << " seconds" << std::endl;
 
     start = std::chrono::high_resolution_clock::now();
-    this->flatLocalTreeVerifyMismatches_ = 0;
-    this->flatLocalTreeVerifyFirstMismatch_.clear();
-    const int FlatMode = MadVoro::GetFlatLocalTreeMode();
-    if(FlatMode != 1)
-    {
-        this->allMyPointsTree = std::make_shared<OctTree<IVec>>(
-            IVec(this->ll_, std::numeric_limits<size_t>::max()),
-            IVec(this->ur_, std::numeric_limits<size_t>::max()));
-        size_t allPointsNum = this->allMyPoints.size();
-        for(size_t pointIdx = 0; pointIdx < allPointsNum; pointIdx++)
-        {
-            const PointT &point = this->allMyPoints[pointIdx];
-            this->allMyPointsTree->insert(IVec(point.x, point.y, point.z, pointIdx));
-        }
-    }
-    else
-    {
-        this->allMyPointsTree.reset();
-    }
+    this->flatAllMyPointsTree_ =
+        std::make_shared<MadVoro::FlatOctTreeFinder<PointT>>(this->allMyPoints, this->ll_, this->ur_);
 
-    if(FlatMode != 0)
-    {
-        this->flatAllMyPointsTree_ =
-            std::make_shared<MadVoro::FlatOctTreeFinder<PointT>>(this->allMyPoints, this->ll_, this->ur_);
-        if(FlatMode == 2 && this->flatAllMyPointsTree_->size() != this->allMyPointsTree->getSize())
-        {
-            if(this->flatLocalTreeVerifyMismatches_ == 0)
-            {
-                std::ostringstream text;
-                text << "BuildPartially size mismatch flat=" << this->flatAllMyPointsTree_->size()
-                     << " ref=" << this->allMyPointsTree->getSize();
-                this->flatLocalTreeVerifyFirstMismatch_ = text.str();
-            }
-            ++this->flatLocalTreeVerifyMismatches_;
-        }
-    }
-    else
-    {
-        this->flatAllMyPointsTree_.reset();
-    }
-
-    if(FlatMode == 0)
-    {
-        this->myPointsTreeLazyPending_ = false;
-        this->myPointsTreeExpandedBounds_ = false;
-        if(this->allMyPoints.size() == activePoints.size())
-        {
-            // not a real parital build
-            this->myPointsTree = this->allMyPointsTree;
-        }
-        else
-        {
-            this->myPointsTree = std::make_shared<OctTree<IVec>>(
-                IVec(this->ll_, std::numeric_limits<size_t>::max()),
-                IVec(this->ur_, std::numeric_limits<size_t>::max()));
-            for(size_t pointIdx = 0; pointIdx < this->Norg_; pointIdx++)
-            {
-                const PointT &point = activePoints[pointIdx];
-                this->myPointsTree->insert(IVec(point.x, point.y, point.z, pointIdx));
-            }
-        }
-    }
-    else
-    {
-        this->myPointsTree.reset();
-        this->myPointsTreeLazyPending_ = true;
-        this->myPointsTreeExpandedBounds_ = false;
-    }
+    // Lazy myPointsTree: built on demand only if GetContainingCell() or periodic MockMesh() needs it.
+    this->myPointsTree.reset();
+    this->myPointsTreeLazyPending_ = true;
+    this->myPointsTreeExpandedBounds_ = false;
 
     this->UpdateRadiuses(activePoints);
 
@@ -4782,10 +5573,7 @@ void Voronoi3D<PointT>::BuildPartially(const std::vector<PointT> &allPoints, con
     ContainerOps::conditional_shrink(volume_);
 
     // Create Voronoi
-    this->voronoiFastVerifyMismatches_ = 0;
-    this->voronoiFastVerifyFirstMismatch_.clear();
     BuildVoronoi(order);
-    this->CheckVoronoiFastVerifyLocal();
 
     this->UpdateCMs();
 }
@@ -4793,85 +5581,47 @@ void Voronoi3D<PointT>::BuildPartially(const std::vector<PointT> &allPoints, con
 template <typename PointT>
 void Voronoi3D<PointT>::BuildVoronoi(std::vector<size_t> const &order)
 {
+    if(this->planeFaces_)
+    {
+        this->BuildPlaneFaces();
+        return;
+    }
     FacesInCell_.resize(Norg_);
     area_.resize(Norg_ * 10);
     Face_CM_.resize(Norg_ * 10);
     FaceNeighbors_.resize(Norg_ * 10);
     PointsInFace_.resize(Norg_ * 10);
 
-    const int VoronoiMode = MadVoro::GetVoronoiFastMode();
-    std::array<size_t, 128> temp, temp3;
-    // Build all voronoi points
+    face_scratch<size_t> temp, temp3;
+    // Build all voronoi points (skipping tetrahedra whose circumcenter was already cached and stayed valid)
     std::size_t Ntetra = del_.tetras_.size();
-    if (VoronoiMode == 0)
+    for (size_t i = 0; i < Ntetra; ++i)
     {
-        for (size_t i = 0; i < Ntetra; ++i)
-            if (ShouldCalcTetraRadius(del_.tetras_[i], Norg_))
-                CalcTetraRadiusCenter(i);
-    }
-    else if (VoronoiMode == 1)
-    {
-        for (size_t i = 0; i < Ntetra; ++i)
+        if (ShouldCalcTetraRadius(del_.tetras_[i], Norg_) && !del_.IsTetraCenterValid(i))
         {
-            if (ShouldCalcTetraRadius(del_.tetras_[i], Norg_) && !del_.IsTetraCenterValid(i))
-            {
-                CalcTetraRadiusCenter(i);
-                del_.MarkTetraCenterValid(i);
-            }
-        }
-    }
-    else
-    {
-        for (size_t i = 0; i < Ntetra; ++i)
-        {
-            if (ShouldCalcTetraRadius(del_.tetras_[i], Norg_))
-            {
-                const bool WasValid = del_.IsTetraCenterValid(i);
-                const PointT CachedCenter = WasValid ? tetra_centers_[i] : PointT();
-                CalcTetraRadiusCenter(i);
-                del_.MarkTetraCenterValid(i);
-                if (WasValid &&
-                    (std::memcmp(&CachedCenter.x, &tetra_centers_[i].x, sizeof(CachedCenter.x)) != 0 ||
-                     std::memcmp(&CachedCenter.y, &tetra_centers_[i].y, sizeof(CachedCenter.y)) != 0 ||
-                     std::memcmp(&CachedCenter.z, &tetra_centers_[i].z, sizeof(CachedCenter.z)) != 0))
-                {
-                    this->RecordVoronoiCenterVerifyMismatch(i, CachedCenter, tetra_centers_[i]);
-                }
-            }
+            CalcTetraRadiusCenter(i);
+            del_.MarkTetraCenterValid(i);
         }
     }
     // Organize the faces and assign them to cells
-    std::array<double, 128> diffs, Atempvec;
+    face_scratch<double> diffs, Atempvec;
 
     size_t FaceCounter = 0;
-    boost::container::flat_set<size_t> neigh_set;
-    std::vector<std::uint32_t> NeighStamp;
+    std::vector<std::uint32_t> NeighStamp(del_.points_.size(), std::uint32_t{0});
     std::uint32_t CurStamp = 0u;
-    if (VoronoiMode != 0)
-    {
-        NeighStamp.assign(del_.points_.size(), std::uint32_t{0});
-    }
     point_vec *temp_points_in_face;
-    std::array<PointT, 128> clean_vec;
-    std::array<double, 128> area_vec_temp;
-    std::array<PointT, 128> normals_temp;
+    face_scratch<PointT> clean_vec;
+    face_scratch<double> area_vec_temp;
+    face_scratch<PointT> normals_temp;
 
     //std::vector<PointT, boost::alignment::aligned_allocator<PointT, 32> > clean_vec;
     for (size_t i = 0; i < Norg_; ++i)
     {
-        if (VoronoiMode != 1)
+        ++CurStamp;
+        if (CurStamp == 0u)
         {
-            neigh_set.clear();
-            neigh_set.reserve(20);
-        }
-        if (VoronoiMode != 0)
-        {
-            ++CurStamp;
-            if (CurStamp == 0u)
-            {
-                std::fill(NeighStamp.begin(), NeighStamp.end(), std::uint32_t{0});
-                CurStamp = 1u;
-            }
+            std::fill(NeighStamp.begin(), NeighStamp.end(), std::uint32_t{0});
+            CurStamp = 1u;
         }
         size_t point = order[i];
         size_t ntet = PointTetras_[point].size();
@@ -4885,44 +5635,43 @@ void Voronoi3D<PointT>::BuildVoronoi(std::vector<size_t> const &order)
                 if (point_other != point && point_other > point)
                 {
                     // Did we already build this face?
-                    bool NotSeen = false;
-                    if (VoronoiMode == 0)
-                    {
-                        NotSeen = (neigh_set.find(point_other) == neigh_set.end());
-                    }
-                    else if (VoronoiMode == 1)
-                    {
-                        NotSeen = (point_other >= NeighStamp.size()) || (NeighStamp[point_other] != CurStamp);
-                    }
-                    else
-                    {
-                        const bool RefNotSeen = (neigh_set.find(point_other) == neigh_set.end());
-                        const bool FastNotSeen =
-                            (point_other >= NeighStamp.size()) || (NeighStamp[point_other] != CurStamp);
-                        if (RefNotSeen != FastNotSeen)
-                        {
-                            this->RecordVoronoiVerifyMismatch("neigh_stamp", point, point_other);
-                        }
-                        NotSeen = RefNotSeen;
-                    }
+                    const bool NotSeen = (point_other >= NeighStamp.size()) || (NeighStamp[point_other] != CurStamp);
                     if (NotSeen)
                     {
-                        size_t temp_size = 0;
-                        // Find all tetras for face
-                        temp[0] = tetcheck;
-                        ++temp_size;
+                        // Find all tetras for face.  The fan grows onto the heap when a
+                        // face has more vertices than the inline capacity, which happens
+                        // where a coarse cell borders a finely resolved region.  The walk
+                        // only ends by returning to its first tetrahedron, so a Delaunay
+                        // with inconsistent neighbour links would otherwise never stop.
+                        temp.clear();
+                        temp.push_back(tetcheck);
                         size_t next_check = NextLoopTetra(del_.tetras_[tetcheck], tetcheck, point, point_other);
                         size_t cur_check = next_check;
                         size_t last_check = tetcheck;
                         while (next_check != tetcheck)
                         {
+                            if(temp.size() > PointTetras_[point].size())
+                            {
+                                MadVoro::Exception::MadVoroException eo("Voronoi3D:BuildVoronoi: the tetrahedron fan around a face visited more tetrahedra than the point has");
+                                eo.addEntry("point", point);
+                                eo.addEntry("point_other", point_other);
+                                eo.addEntry("Norg", Norg_);
+                                eo.addEntry("first tetra", tetcheck);
+                                eo.addEntry("current tetra", cur_check);
+                                eo.addEntry("fan size", temp.size());
+                                eo.addEntry("tetras of point", PointTetras_[point].size());
+                                eo.addEntry("Point", del_.points_[point]);
+                                eo.addEntry("Point other", del_.points_[point_other]);
+                                eo.addEntry("distance", abs(del_.points_[point] - del_.points_[point_other]));
+                                throw eo;
+                            }
                             Tetrahedron const &tet_check = del_.tetras_[cur_check];
-                            temp[temp_size] = cur_check;
-                            ++temp_size;
+                            temp.push_back(cur_check);
                             next_check = NextLoopTetra(tet_check, last_check, point, point_other);
                             last_check = cur_check;
                             cur_check = next_check;
                         }
+                        const size_t temp_size = temp.size();
                         // Is face too small?
                         if (temp_size < 3)
                             continue;
@@ -4933,7 +5682,7 @@ void Voronoi3D<PointT>::BuildVoronoi(std::vector<size_t> const &order)
                             continue;
                         CalcFaceAreaCM(*temp_points_in_face, tetra_centers_, clean_vec, area_[FaceCounter],
                                                      Face_CM_[FaceCounter], Atempvec);
-                        if (area_[FaceCounter] < (Asize * (IsPointOutsideBox(point_other) ? 1e-14 : 1e-15)))
+                        if (area_[FaceCounter] < (Asize * ((IsPointOutsideBox(point_other) && !IsPeriodicImage(point_other)) ? 1e-14 : 1e-15)))
                             continue;
                         if (point_other >= Norg_ && point_other < (Norg_ + 4))
                         {
@@ -4950,69 +5699,17 @@ void Voronoi3D<PointT>::BuildVoronoi(std::vector<size_t> const &order)
                         }
                         // Make faces right handed
                         MakeRightHandFace(*temp_points_in_face, del_.points_[point], tetra_centers_, temp3, area_[FaceCounter]);
-                        if (VoronoiMode == 0)
+                        try
                         {
-                            try
-                            {
-                                CleanSameLine(*temp_points_in_face, tetra_centers_, area_vec_temp);
-                            }
-                            catch(MadVoro::Exception::MadVoroException &eo)
-                            {
-                                eo.addEntry("Points0", del_.points_[point]);
-                                eo.addEntry("Points1", del_.points_[point_other]);
-                                eo.addEntry("diff", abs(del_.points_[point] - del_.points_[point_other]));
-                                eo.addEntry("Asize", Asize);
-                                continue;
-                            }
+                            CleanSameLineFast(*temp_points_in_face, tetra_centers_, area_vec_temp, normals_temp);
                         }
-                        else if (VoronoiMode == 1)
+                        catch(MadVoro::Exception::MadVoroException &eo)
                         {
-                            try
-                            {
-                                CleanSameLineFast(*temp_points_in_face, tetra_centers_, area_vec_temp, normals_temp);
-                            }
-                            catch(MadVoro::Exception::MadVoroException &eo)
-                            {
-                                eo.addEntry("Points0", del_.points_[point]);
-                                eo.addEntry("Points1", del_.points_[point_other]);
-                                eo.addEntry("diff", abs(del_.points_[point] - del_.points_[point_other]));
-                                eo.addEntry("Asize", Asize);
-                                continue;
-                            }
-                        }
-                        else
-                        {
-                            point_vec fast_indeces = *temp_points_in_face;
-                            bool fast_threw = false;
-                            try
-                            {
-                                CleanSameLineFast(fast_indeces, tetra_centers_, area_vec_temp, normals_temp);
-                            }
-                            catch(MadVoro::Exception::MadVoroException &)
-                            {
-                                fast_threw = true;
-                            }
-                            bool ref_threw = false;
-                            try
-                            {
-                                CleanSameLine(*temp_points_in_face, tetra_centers_, area_vec_temp);
-                            }
-                            catch(MadVoro::Exception::MadVoroException &eo)
-                            {
-                                ref_threw = true;
-                                eo.addEntry("Points0", del_.points_[point]);
-                                eo.addEntry("Points1", del_.points_[point_other]);
-                                eo.addEntry("diff", abs(del_.points_[point] - del_.points_[point_other]));
-                                eo.addEntry("Asize", Asize);
-                            }
-                            if (fast_threw != ref_threw || (!ref_threw && fast_indeces != *temp_points_in_face))
-                            {
-                                this->RecordVoronoiVerifyMismatch("clean_same_line", point, point_other);
-                            }
-                            if (ref_threw)
-                            {
-                                continue;
-                            }
+                            eo.addEntry("Points0", del_.points_[point]);
+                            eo.addEntry("Points1", del_.points_[point_other]);
+                            eo.addEntry("diff", abs(del_.points_[point] - del_.points_[point_other]));
+                            eo.addEntry("Asize", Asize);
+                            continue;
                         }
                         FaceNeighbors_[FaceCounter].first = point;
                         FaceNeighbors_[FaceCounter].second = point_other;
@@ -5022,11 +5719,7 @@ void Voronoi3D<PointT>::BuildVoronoi(std::vector<size_t> const &order)
                         {
                             FacesInCell_[point_other].push_back(FaceCounter);
                         }
-                        if (VoronoiMode != 1)
-                        {
-                            neigh_set.insert(point_other);
-                        }
-                        if (VoronoiMode != 0 && point_other < NeighStamp.size())
+                        if (point_other < NeighStamp.size())
                         {
                             NeighStamp[point_other] = CurStamp;
                         }
@@ -5045,10 +5738,18 @@ void Voronoi3D<PointT>::BuildVoronoi(std::vector<size_t> const &order)
         }
     }
 
-    // Fix Face CM (this prevents large face velocities for close by points)
-    size_t Nfaces = FaceCounter;
+    this->FinishFaces(FaceCounter);
+}
+
+/**
+ * Projects each face centroid onto the bisector plane of its two generators (this prevents large face velocities for
+ * close by points) and trims the face arrays to the faces built.
+*/
+template <typename PointT>
+void Voronoi3D<PointT>::FinishFaces(size_t faceCount)
+{
     PointT mid, norm;
-    for (size_t i = 0; i < Nfaces; ++i)
+    for (size_t i = 0; i < faceCount; ++i)
     {
         mid = del_.points_[FaceNeighbors_[i].first];
         mid += del_.points_[FaceNeighbors_[i].second];
@@ -5058,13 +5759,13 @@ void Voronoi3D<PointT>::BuildVoronoi(std::vector<size_t> const &order)
         Face_CM_[i] -= ScalarProd(Face_CM_[i] - mid, norm) * norm / ScalarProd(norm, norm);
     }
 
-    area_.resize(FaceCounter);
+    area_.resize(faceCount);
     ContainerOps::conditional_shrink(area_);
-    Face_CM_.resize(FaceCounter);
+    Face_CM_.resize(faceCount);
     ContainerOps::conditional_shrink(Face_CM_);
-    FaceNeighbors_.resize(FaceCounter);
+    FaceNeighbors_.resize(faceCount);
     ContainerOps::conditional_shrink(FaceNeighbors_);
-    PointsInFace_.resize(FaceCounter);
+    PointsInFace_.resize(faceCount);
     ContainerOps::conditional_shrink(PointsInFace_);
     for(size_t i = 0; i < Norg_; ++i)
     {
@@ -5072,17 +5773,371 @@ void Voronoi3D<PointT>::BuildVoronoi(std::vector<size_t> const &order)
     }
 }
 
+/**
+ * Faces of a wedge (SetPlaneFaces). Every generator lies on z = 0 and the walls, two always-mirrored faces, pass through
+ * the x-axis, so a cell is its in-plane Voronoi polygon, cut at the axis y = 0, extended between the walls: its vertices
+ * lifted onto each wall give the faces towards in-plane neighbors (planar quadrilaterals, triangles where a vertex is on
+ * the axis) and its two wall faces. The polygon is cut out by the bisectors of the in-plane points of the cell's
+ * tetrahedra: a 3D Delaunay edge between two points of the plane is a 2D Delaunay edge (the trace of its empty sphere is
+ * an empty circle). The ring of tetrahedra around each edge, which BuildVoronoi walks, passes in the wedge through six
+ * cospherical points per in-plane triangle and leaves faces that are zero in exact geometry.
+ * A face between two local cells is built once, from the lower index, and an in-plane edge shorter than
+ * PLANE_FACE_EDGE_TOLERANCE times the distance between its generators is dropped (cocircular generators give edges of
+ * round-off length; the test is in the plane, so it does not depend on the height of the face).
+*/
+template <typename PointT>
+void Voronoi3D<PointT>::BuildPlaneFaces(void)
+{
+    constexpr size_t axisEdge = std::numeric_limits<size_t>::max(), openEdge = axisEdge - 1;
+    if(not this->hasGeneratorPlane_ or this->generatorPlaneNormal_.x != 0 or this->generatorPlaneNormal_.y != 0
+        or this->generatorPlaneOffset_ != 0 or this->alwaysMirroredFaces_.size() != 2 or this->HasPeriodicBoundaries())
+    {
+        MadVoro::Exception::MadVoroException eo("BuildPlaneFaces: needs the generator plane z = 0, two always-mirrored faces and no periodicity");
+        eo.addEntry("Generator plane", this->hasGeneratorPlane_);
+        eo.addEntry("Always-mirrored faces", this->alwaysMirroredFaces_.size());
+        throw eo;
+    }
+    // Wall planes: the same face vertices and normal as MirrorPoint, so the lifted vertices lie on the planes the mirrors
+    // were reflected across
+    std::array<const Face3D<PointT>*, 2> walls;
+    std::array<PointT, 2> wallNormals;
+    for(size_t f = 0; f < 2; ++f)
+    {
+        if(this->alwaysMirroredFaces_[f] >= this->box_faces_.size())
+        {
+            MadVoro::Exception::MadVoroException eo("BuildPlaneFaces: always-mirrored face index out of range");
+            eo.addEntry("Face index", this->alwaysMirroredFaces_[f]);
+            eo.addEntry("Number of box faces", this->box_faces_.size());
+            throw eo;
+        }
+        walls[f] = &this->box_faces_[this->alwaysMirroredFaces_[f]];
+        const PointT &origin = walls[f]->vertices[0];
+        PointT normal = CrossProduct(walls[f]->vertices[1] - origin, walls[f]->vertices[2] - origin);
+        wallNormals[f] = normal / abs(normal);
+        // The cross product leaves ~1e-20 in the x component of the normal of a wall built from the x-axis
+        if(std::abs(wallNormals[f].x) > 1e-12 or std::abs(wallNormals[f].z) < 1e-12 or origin.y != 0 or origin.z != 0)
+        {
+            MadVoro::Exception::MadVoroException eo("BuildPlaneFaces: a wall does not pass through the x-axis");
+            eo.addEntry("Face index", this->alwaysMirroredFaces_[f]);
+            eo.addEntry("Normal", wallNormals[f]);
+            eo.addEntry("First vertex", origin);
+            throw eo;
+        }
+    }
+    // Where the vertical line through (x, y) meets wall f; exactly z = 0 on the axis
+    auto lift = [&walls, &wallNormals](size_t f, double x, double y)
+    {
+        const PointT &origin = walls[f]->vertices[0];
+        const PointT &normal = wallNormals[f];
+        const double z = y == 0 ? 0.0 : origin.z - (normal.x * (x - origin.x) + normal.y * (y - origin.y)) / normal.z;
+        return PointT(x, y, z);
+    };
+
+    FacesInCell_.resize(Norg_);
+    area_.resize(Norg_ * 10);
+    Face_CM_.resize(Norg_ * 10);
+    FaceNeighbors_.resize(Norg_ * 10);
+    PointsInFace_.resize(Norg_ * 10);
+    this->planeFaceStats_ = PlaneFaceStats();
+    this->planeFaceStats_.cells = Norg_;
+
+    face_scratch<size_t> ring, temp3;
+    face_scratch<double> diffs, Atempvec, area_vec_temp;
+    face_scratch<PointT> clean_vec;
+    std::vector<size_t> inPlane;
+    std::vector<std::array<double, 2>> polygon, clipped;
+    std::vector<size_t> labels, clippedLabels;
+    size_t faceCounter = 0;
+
+    // Adds the face between local cell `first` and `second` through the face points ring[0..n), after the same cleanup as
+    // BuildVoronoi; returns false if the cleanup leaves no face
+    auto addFace = [&](size_t first, size_t second)
+    {
+        point_vec &pointsInFace = PointsInFace_[faceCounter];
+        const PointT d = del_.points_[first] - del_.points_[second];
+        CleanDuplicates(ring, tetra_centers_, pointsInFace, ScalarProd(d, d), diffs, clean_vec, ring.size());
+        if(pointsInFace.size() < 3)
+        {
+            return false;
+        }
+        CalcFaceAreaCM(pointsInFace, tetra_centers_, clean_vec, area_[faceCounter], Face_CM_[faceCounter], Atempvec);
+        if(not (area_[faceCounter] > 0))
+        {
+            return false;
+        }
+        MakeRightHandFace(pointsInFace, del_.points_[first], tetra_centers_, temp3, area_[faceCounter]);
+        try
+        {
+            CleanSameLine(pointsInFace, tetra_centers_, area_vec_temp);
+        }
+        catch(MadVoro::Exception::MadVoroException &)
+        {
+            return false;
+        }
+        FaceNeighbors_[faceCounter] = std::make_pair(first, second);
+        FacesInCell_[first].push_back(faceCounter);
+        if(second < Norg_)
+        {
+            FacesInCell_[second].push_back(faceCounter);
+        }
+        ++faceCounter;
+        if(faceCounter == FaceNeighbors_.size())
+        {
+            area_.resize(static_cast<size_t>(static_cast<double>(area_.size()) * 1.25));
+            Face_CM_.resize(static_cast<size_t>(static_cast<double>(Face_CM_.size()) * 1.25));
+            FaceNeighbors_.resize(static_cast<size_t>(static_cast<double>(FaceNeighbors_.size()) * 1.25));
+            PointsInFace_.resize(static_cast<size_t>(static_cast<double>(PointsInFace_.size()) * 1.25));
+        }
+        return true;
+    };
+
+    for(size_t cell = 0; cell < Norg_; ++cell)
+    {
+        const PointT &point = del_.points_[cell];
+        if(point.z != 0)
+        {
+            MadVoro::Exception::MadVoroException eo("BuildPlaneFaces: a generator is off the plane z = 0");
+            eo.addEntry("Cell", cell);
+            eo.addEntry("Point", point);
+            throw eo;
+        }
+        // In-plane points and the cell's own wall mirrors among the vertices of its tetrahedra; the other points off the
+        // plane are other cells' wall mirrors
+        const std::array<PointT, 2> ownMirrors = {MirrorPoint(*walls[0], point), MirrorPoint(*walls[1], point)};
+        std::array<size_t, 2> mirrorIndices = {axisEdge, axisEdge};
+        inPlane.clear();
+        if(this->planeMesh_)
+        {
+            // The vertices of the cell's triangles (the axis mirrors and the starting triangle's corners have labels
+            // beyond the point store) and the wall mirrors where BuildLocalPlane stored them
+            for(const size_t &triangleIdx : PointTetras_[cell])
+            {
+                for(const size_t &vertex : this->plane_.Triangles()[triangleIdx].vertices)
+                {
+                    const size_t label = this->plane_.Label(vertex);
+                    if(label != cell and label < del_.points_.size())
+                    {
+                        inPlane.push_back(label);
+                    }
+                }
+            }
+            for(size_t f = 0; f < 2; ++f)
+            {
+                const size_t index = Norg_ + 4 + f * Norg_ + cell;
+                if(index < del_.points_.size() and del_.points_[index] == ownMirrors[f])
+                {
+                    mirrorIndices[f] = index;
+                }
+            }
+        }
+        for(const size_t &tetraIdx : PointTetras_[cell])
+        {
+            if(this->planeMesh_)
+            {
+                break;
+            }
+            for(const size_t &other : del_.tetras_[tetraIdx].points)
+            {
+                if(other == cell or (other >= Norg_ and other < Norg_ + 4))
+                {
+                    continue;
+                }
+                const PointT &otherPoint = del_.points_[other];
+                if(otherPoint.z == 0)
+                {
+                    inPlane.push_back(other);
+                }
+                for(size_t f = 0; f < 2; ++f)
+                {
+                    if(otherPoint == ownMirrors[f])
+                    {
+                        mirrorIndices[f] = other;
+                    }
+                }
+            }
+        }
+        std::sort(inPlane.begin(), inPlane.end());
+        inPlane.erase(std::unique(inPlane.begin(), inPlane.end()), inPlane.end());
+        if(mirrorIndices[0] == axisEdge or mirrorIndices[1] == axisEdge or inPlane.empty())
+        {
+            MadVoro::Exception::MadVoroException eo("BuildPlaneFaces: a cell lacks its wall mirrors or in-plane neighbors");
+            eo.addEntry("Cell", cell);
+            eo.addEntry("Point", point);
+            eo.addEntry("Upper mirror found", mirrorIndices[0] != axisEdge);
+            eo.addEntry("Lower mirror found", mirrorIndices[1] != axisEdge);
+            eo.addEntry("In-plane neighbors", inPlane.size());
+            throw eo;
+        }
+
+        // Cut the polygon out of a rectangle on the axis that contains it (a Voronoi vertex can be farther than the
+        // farthest neighbor, hence the factor; a side of the rectangle that survives means the cell is not closed)
+        double reach = 0;
+        for(const size_t &other : inPlane)
+        {
+            reach = std::max(reach, std::hypot(del_.points_[other].x - point.x, del_.points_[other].y - point.y));
+        }
+        // In the plane mesh the cell's Voronoi vertices are the circumcentres of its triangles, and with flat triangles
+        // they are much farther than 10 neighbour distances (a nearly collinear row of generators at the hot slab edge,
+        // 2026-10-22: circumradius 0.026 next to neighbours 1.2e-3 away), so the rectangle covers them too
+        double vertexReach = 0;
+        if(this->planeMesh_)
+        {
+            for(const size_t &triangleIdx : PointTetras_[cell])
+            {
+                double cx = 0, cy = 0, radius = 0;
+                this->plane_.Circumcircle(triangleIdx, cx, cy, radius);
+                vertexReach = std::max(vertexReach, std::hypot(cx - point.x, cy - point.y));
+            }
+        }
+        const double half = std::max(10 * reach, 2 * vertexReach);
+        polygon = {{point.x - half, 0}, {point.x + half, 0}, {point.x + half, point.y + half}, {point.x - half, point.y + half}};
+        labels = {axisEdge, openEdge, openEdge, openEdge}; // labels[k]: what made the edge from polygon[k] to polygon[k + 1]
+        for(const size_t &other : inPlane)
+        {
+            const PointT &otherPoint = del_.points_[other];
+            const double nx = otherPoint.x - point.x, ny = otherPoint.y - point.y;
+            const double mx = 0.5 * (otherPoint.x + point.x), my = 0.5 * (otherPoint.y + point.y);
+            if(nx == 0 and ny == 0)
+            {
+                continue;
+            }
+            // Keep the side of the bisector closer to the cell's generator: (X - M) . (Q - P) <= 0
+            clipped.clear();
+            clippedLabels.clear();
+            const size_t n = polygon.size();
+            for(size_t k = 0; k < n; ++k)
+            {
+                const std::array<double, 2> &a = polygon[k], &b = polygon[(k + 1) % n];
+                const double da = (a[0] - mx) * nx + (a[1] - my) * ny, db = (b[0] - mx) * nx + (b[1] - my) * ny;
+                if(da <= 0)
+                {
+                    if(db > 0 and da < 0)
+                    {
+                        // Leaves through the bisector: the part up to the crossing keeps its label, then the bisector
+                        const double s = da / (da - db);
+                        clipped.push_back(a);
+                        clippedLabels.push_back(labels[k]);
+                        clipped.push_back({a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1])});
+                        clippedLabels.push_back(other);
+                    }
+                    else
+                    {
+                        clipped.push_back(a);
+                        clippedLabels.push_back(db > 0 ? other : labels[k]);
+                    }
+                }
+                else if(db < 0)
+                {
+                    // Enters through the bisector: from the crossing on, the edge keeps its label
+                    const double s = da / (da - db);
+                    clipped.push_back({a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1])});
+                    clippedLabels.push_back(labels[k]);
+                }
+            }
+            polygon.swap(clipped);
+            labels.swap(clippedLabels);
+        }
+        const size_t n = polygon.size();
+        if(n < 3 or std::find(labels.begin(), labels.end(), openEdge) != labels.end())
+        {
+            MadVoro::Exception::MadVoroException eo("BuildPlaneFaces: the in-plane polygon of a cell is not closed");
+            eo.addEntry("Cell", cell);
+            eo.addEntry("Point", point);
+            eo.addEntry("Polygon vertices", n);
+            eo.addEntry("In-plane neighbors", inPlane.size());
+            // What surrounds the cell: its in-plane neighbors, the vertices of its triangles (super-triangle corners and
+            // labels past the point store are not neighbors) and the rectangle sides that survived the clipping
+            eo.addEntry("Norg", Norg_);
+            eo.addEntry("Point store size", del_.points_.size());
+            for(const size_t &other : inPlane)
+            {
+                eo.addEntry("neighbor " + std::to_string(other), del_.points_[other]);
+            }
+            if(this->planeMesh_)
+            {
+                for(const size_t &triangleIdx : PointTetras_[cell])
+                {
+                    double cx = 0, cy = 0, radius = 0;
+                    this->plane_.Circumcircle(triangleIdx, cx, cy, radius);
+                    std::string vertices;
+                    for(const size_t &vertex : this->plane_.Triangles()[triangleIdx].vertices)
+                    {
+                        vertices += (this->plane_.IsSuper(vertex) ? " super " : " ") + std::to_string(this->plane_.Label(vertex));
+                    }
+                    eo.addEntry("triangle " + std::to_string(triangleIdx) + " labels" + vertices + ", circumradius", radius);
+                }
+            }
+            for(size_t k = 0; k < n; ++k)
+            {
+                eo.addEntry("polygon " + std::to_string(k) + (labels[k] == openEdge ? " (open side) x" : " x"), polygon[k][0]);
+                eo.addEntry("polygon " + std::to_string(k) + " y", polygon[k][1]);
+            }
+            throw eo;
+        }
+
+        // Lifted vertices: polygon[k] onto wall f is face point first + 2 k + f
+        const size_t first = tetra_centers_.size();
+        for(size_t k = 0; k < n; ++k)
+        {
+            tetra_centers_.push_back(lift(0, polygon[k][0], polygon[k][1]));
+            tetra_centers_.push_back(lift(1, polygon[k][0], polygon[k][1]));
+        }
+        for(size_t k = 0; k < n; ++k)
+        {
+            const size_t other = labels[k];
+            if(other == axisEdge or (other < Norg_ and other < cell))
+            {
+                continue; // no face on the axis; a face with a lower local cell was built from that cell's polygon
+            }
+            const size_t next = (k + 1) % n;
+            const PointT &otherPoint = del_.points_[other];
+            if(std::hypot(polygon[next][0] - polygon[k][0], polygon[next][1] - polygon[k][1])
+                < PLANE_FACE_EDGE_TOLERANCE * std::hypot(otherPoint.x - point.x, otherPoint.y - point.y))
+            {
+                ++this->planeFaceStats_.droppedEdges;
+                continue;
+            }
+            ring.assign({first + 2 * k, first + 2 * next, first + 2 * next + 1, first + 2 * k + 1});
+            if(not addFace(cell, other))
+            {
+                ++this->planeFaceStats_.droppedFaces;
+            }
+        }
+        for(size_t f = 0; f < 2; ++f)
+        {
+            ring.clear();
+            for(size_t k = 0; k < n; ++k)
+            {
+                ring.push_back(first + 2 * k + f);
+            }
+            if(not addFace(cell, mirrorIndices[f]))
+            {
+                MadVoro::Exception::MadVoroException eo("BuildPlaneFaces: a wall face vanished in the cleanup");
+                eo.addEntry("Cell", cell);
+                eo.addEntry("Point", point);
+                eo.addEntry("Wall", f);
+                eo.addEntry("Polygon vertices", n);
+                throw eo;
+            }
+        }
+    }
+    this->planeFaceStats_.faces = faceCounter;
+    this->FinishFaces(faceCounter);
+}
+
 template <typename PointT>
 inline double Voronoi3D<PointT>::GetRadius(const size_t &index) const
 {
-    const int VoronoiMode = MadVoro::GetVoronoiFastMode();
-    if(R_[index] < 0 || (VoronoiMode != 0 && !del_.IsTetraCenterValid(index)))
+    if(this->planeMesh_)
+    {
+        double cx, cy, radius;
+        this->plane_.Circumcircle(index, cx, cy, radius);
+        return radius;
+    }
+    if(R_[index] < 0 || !del_.IsTetraCenterValid(index))
     {
         R_[index] = CalcTetraRadiusCenter(index);
-        if(VoronoiMode != 0)
-        {
-            const_cast<Delaunay3D<PointT> &>(del_).MarkTetraCenterValid(index);
-        }
+        const_cast<Delaunay3D<PointT> &>(del_).MarkTetraCenterValid(index);
     }
     if(std::isnan(this->R_[index]) or not std::isfinite(this->R_[index]))
     {
@@ -5485,99 +6540,6 @@ void Voronoi3D<PointT>::CalcCellCMVolume(std::size_t index)
 
 
 template <typename PointT>
-void Voronoi3D<PointT>::RecordVoronoiVerifyMismatch(const char *Kind, size_t IndexA, size_t IndexB)
-{
-    if(this->voronoiFastVerifyMismatches_ == 0)
-    {
-        std::ostringstream text;
-        text << "MADVORO_VORONOI_FAST " << Kind << " mismatch idxA=" << IndexA << " idxB=" << IndexB;
-        this->voronoiFastVerifyFirstMismatch_ = text.str();
-    }
-    ++this->voronoiFastVerifyMismatches_;
-}
-
-template <typename PointT>
-void Voronoi3D<PointT>::RecordVoronoiCenterVerifyMismatch(size_t TetraIdx, const PointT &Cached, const PointT &Computed)
-{
-    if(this->voronoiFastVerifyMismatches_ == 0)
-    {
-        std::ostringstream text;
-        text.precision(17);
-        text << "MADVORO_VORONOI_FAST tetra_center mismatch tetra=" << TetraIdx
-             << " cached=(" << Cached.x << "," << Cached.y << "," << Cached.z << ")"
-             << " computed=(" << Computed.x << "," << Computed.y << "," << Computed.z << ")";
-        this->voronoiFastVerifyFirstMismatch_ = text.str();
-    }
-    ++this->voronoiFastVerifyMismatches_;
-}
-
-template <typename PointT>
-void Voronoi3D<PointT>::CheckVoronoiFastVerifyLocal() const
-{
-    if(MadVoro::GetVoronoiFastMode() != 2 || this->voronoiFastVerifyMismatches_ == 0)
-    {
-        return;
-    }
-    std::ostringstream VerifyText;
-    VerifyText << "MADVORO_VORONOI_FAST_VERIFY_MISMATCH total=" << this->voronoiFastVerifyMismatches_
-               << " first: " << this->voronoiFastVerifyFirstMismatch_;
-    std::cerr << VerifyText.str() << std::endl;
-    throw MadVoro::Exception::MadVoroVerifyError(VerifyText.str());
-}
-
-#ifdef MADVORO_WITH_MPI
-template <typename PointT>
-void Voronoi3D<PointT>::CheckVoronoiFastVerify(const MPI_Comm &comm) const
-{
-    if(MadVoro::GetVoronoiFastMode() != 2)
-    {
-        return;
-    }
-    int rank = 0, size = 1;
-    MPI_Comm_rank(comm, &rank);
-    MPI_Comm_size(comm, &size);
-    unsigned long long VerifyLocal = static_cast<unsigned long long>(this->voronoiFastVerifyMismatches_);
-    unsigned long long VerifyTotal = VerifyLocal;
-    MPI_Allreduce(MPI_IN_PLACE, &VerifyTotal, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm);
-    if(VerifyTotal != 0)
-    {
-        std::ostringstream VerifyText;
-        VerifyText << "MADVORO_VORONOI_FAST_VERIFY_MISMATCH total=" << VerifyTotal
-                   << " rank=" << rank << " local=" << VerifyLocal;
-        if(VerifyLocal != 0)
-        {
-            VerifyText << " first: " << this->voronoiFastVerifyFirstMismatch_;
-        }
-        int VerifyFirstRank = (VerifyLocal != 0) ? rank : size;
-        MPI_Allreduce(MPI_IN_PLACE, &VerifyFirstRank, 1, MPI_INT, MPI_MIN, comm);
-        if(rank == VerifyFirstRank)
-        {
-            std::cerr << VerifyText.str() << std::endl;
-        }
-        throw MadVoro::Exception::MadVoroVerifyError(VerifyText.str());
-    }
-}
-#endif // MADVORO_WITH_MPI
-
-template <typename PointT>
-void Voronoi3D<PointT>::SyncWave2BModes()
-{
-    this->del_.SetDelaunayFastMode(MadVoro::GetDelaunayFastMode());
-    #ifdef MADVORO_WITH_MPI
-    const int RoutingMode = MadVoro::GetFlatRoutingMode();
-    SetDistributedOctEnvFlatRoutingMode(RoutingMode);
-    if(this->pointsManager != nullptr)
-    {
-        const std::shared_ptr<EnvironmentAgent<PointT>> EnvAgent = this->pointsManager->getEnvironmentAgent();
-        if(auto *OctAgent = dynamic_cast<DistributedOctEnvironmentAgent<PointT>*>(EnvAgent.get()))
-        {
-            OctAgent->SetFlatRoutingMode(RoutingMode);
-        }
-    }
-    #endif // MADVORO_WITH_MPI
-}
-
-template <typename PointT>
 void Voronoi3D<PointT>::EnsureMyPointsTree() const
 {
     if(this->myPointsTree != nullptr || !this->myPointsTreeLazyPending_)
@@ -5592,29 +6554,19 @@ void Voronoi3D<PointT>::EnsureMyPointsTree() const
         TreeLL = this->ll_ - Width * 0.00001;
         TreeUR = this->ur_ + Width * 0.00001;
     }
-    if(this->allMyPoints.size() == this->Norg_)
+    this->myPointsTree = std::make_shared<OctTree<IVec>>(
+        IVec(TreeLL, std::numeric_limits<size_t>::max()),
+        IVec(TreeUR, std::numeric_limits<size_t>::max()));
+    if(this->del_.points_.size() >= this->Norg_)
     {
-        if(this->allMyPointsTree != nullptr)
+        for(size_t pointIdx = 0; pointIdx < this->Norg_; ++pointIdx)
         {
-            this->myPointsTree = this->allMyPointsTree;
-        }
-        else
-        {
-            this->myPointsTree = std::make_shared<OctTree<IVec>>(
-                IVec(TreeLL, std::numeric_limits<size_t>::max()),
-                IVec(TreeUR, std::numeric_limits<size_t>::max()));
-            for(size_t pointIdx = 0; pointIdx < this->allMyPoints.size(); ++pointIdx)
-            {
-                const PointT &point = this->allMyPoints[pointIdx];
-                this->myPointsTree->insert(IVec(point.x, point.y, point.z, pointIdx));
-            }
+            const PointT &point = this->del_.points_[pointIdx];
+            this->myPointsTree->insert(IVec(point.x, point.y, point.z, pointIdx));
         }
     }
     else
     {
-        this->myPointsTree = std::make_shared<OctTree<IVec>>(
-            IVec(TreeLL, std::numeric_limits<size_t>::max()),
-            IVec(TreeUR, std::numeric_limits<size_t>::max()));
         for(size_t pointIdx = 0; pointIdx < this->Norg_; ++pointIdx)
         {
             const PointT &point = this->allMyPoints[this->indicesInAllMyPoints.at(pointIdx)];
@@ -5628,7 +6580,45 @@ template <typename PointT>
 size_t Voronoi3D<PointT>::GetContainingCell(const PointT &point) const
 {
     this->EnsureMyPointsTree();
-    return this->myPointsTree->closestPoint(point).getIndex();
+    if(!this->HasPeriodicBoundaries())
+    {
+        return this->myPointsTree->closestPoint(point).getIndex();
+    }
+    PointT q0 = point;
+    this->WrapPeriodicPoint(q0);
+    PointT L = this->ur_ - this->ll_;
+    size_t bestIdx = this->myPointsTree->closestPoint(q0).getIndex();
+    typename PointT::coord_type bestDist2 = abs(this->GetMeshPoint(bestIdx) - q0);
+    bestDist2 = bestDist2 * bestDist2;
+    const int minSx = this->periodic_[0] ? -1 : 0;
+    const int maxSx = this->periodic_[0] ? 1 : 0;
+    const int minSy = this->periodic_[1] ? -1 : 0;
+    const int maxSy = this->periodic_[1] ? 1 : 0;
+    const int minSz = this->periodic_[2] ? -1 : 0;
+    const int maxSz = this->periodic_[2] ? 1 : 0;
+    for(int sx = minSx; sx <= maxSx; ++sx)
+    {
+        for(int sy = minSy; sy <= maxSy; ++sy)
+        {
+            for(int sz = minSz; sz <= maxSz; ++sz)
+            {
+                if(sx == 0 && sy == 0 && sz == 0)
+                {
+                    continue;
+                }
+                PointT qi(q0.x + L.x * sx, q0.y + L.y * sy, q0.z + L.z * sz);
+                size_t idx = this->myPointsTree->closestPoint(qi).getIndex();
+                typename PointT::coord_type dist2 = abs(this->GetMeshPoint(idx) - qi);
+                dist2 = dist2 * dist2;
+                if(dist2 < bestDist2)
+                {
+                    bestDist2 = dist2;
+                    bestIdx = idx;
+                }
+            }
+        }
+    }
+    return bestIdx;
 }
 
 template <typename PointT>
@@ -5751,13 +6741,18 @@ Voronoi3D<PointT>::Voronoi3D(Voronoi3D<PointT> const &other) : ll_(other.ll_), u
                                                     Nghost_(other.Nghost_), self_index_(other.self_index_),
                                                 #endif // MADVORO_WITH_MPI
                                                 temp_points_(std::array<PointT, 4>()), temp_points2_(std::array<PointT, 5>()), box_faces_(other.box_faces_),
+                                                periodic_(other.periodic_), periodicImageTranslation_(other.periodicImageTranslation_),
+                                                periodicImagePhysical_(other.periodicImagePhysical_),
+                                                hasGeneratorPlane_(other.hasGeneratorPlane_), generatorPlaneNormal_(other.generatorPlaneNormal_),
+                                                generatorPlaneOffset_(other.generatorPlaneOffset_), alwaysMirroredFaces_(other.alwaysMirroredFaces_),
+                                                alwaysMirroredInDelaunay_(other.alwaysMirroredInDelaunay_), planeFaces_(other.planeFaces_),
+                                                planeFaceStats_(other.planeFaceStats_), planeMesh_(other.planeMesh_), plane_(other.plane_),
                                                 myPointsTree(other.myPointsTree),
-                                                allMyPointsTree(other.allMyPointsTree),
                                                 flatAllMyPointsTree_(other.flatAllMyPointsTree_),
                                                 myPointsTreeLazyPending_(other.myPointsTreeLazyPending_),
                                                 myPointsTreeExpandedBounds_(other.myPointsTreeExpandedBounds_),
                                                 #ifdef MADVORO_WITH_MPI
-                                                    pointsManager(other.pointsManager->clone()), indexingToSave(other.indexingToSave),
+                                                    pointsManager(other.pointsManager ? other.pointsManager->clone() : nullptr), indexingToSave(other.indexingToSave),
                                                 #endif // MADVORO_WITH_MPI
                                                 rangeFinder(other.rangeFinder), allMyPoints(other.allMyPoints),
                                                 allPointsWeights(other.allPointsWeights), radiuses(other.radiuses),
@@ -5822,13 +6817,29 @@ bool Voronoi3D<PointT>::IsPointInCell(const PointT &point, size_t cellIndex, boo
     }
 
     double width = this->GetWidth(cellIndex);
+    PointT q = point;
+    this->WrapPeriodicPoint(q);
+    if(this->HasPeriodicBoundaries())
+    {
+        PointT L = this->ur_ - this->ll_;
+        typename PointT::coord_type deltas[3] = {q.x - this->del_.points_[cellIndex].x, q.y - this->del_.points_[cellIndex].y, q.z - this->del_.points_[cellIndex].z};
+        typename PointT::coord_type lengths[3] = {L.x, L.y, L.z};
+        typename PointT::coord_type *qCoords[3] = {&q.x, &q.y, &q.z};
+        for(size_t d = 0; d < 3; ++d)
+        {
+            if(this->periodic_[d])
+            {
+                *qCoords[d] -= lengths[d] * std::nearbyint(deltas[d] / lengths[d]);
+            }
+        }
+    }
     for(size_t faceIdx : this->FacesInCell_[cellIndex])
     {
         const PointT &p1 = this->del_.points_[this->GetFaceNeighbors(faceIdx).first];
         const PointT &p2 = this->del_.points_[this->GetFaceNeighbors(faceIdx).second];
         PointT normal = (this->GetFaceNeighbors(faceIdx).second == cellIndex)? p2 - p1 : p1 - p2;
         PointT p = (p1 + p2) * 0.5;
-        double dot = ScalarProd(normal, point - p);
+        double dot = ScalarProd(normal, q - p);
         if(verboseInfo)
         {
             size_t neighbor = (this->GetFaceNeighbors(faceIdx).first == cellIndex)? this->GetFaceNeighbors(faceIdx).second : this->GetFaceNeighbors(faceIdx).first;
@@ -5873,13 +6884,29 @@ template <typename PointT>
 std::pair<bool, size_t> Voronoi3D<PointT>::FindViolatedFaceNeighbor(const PointT &point, size_t cellIndex) const
 {
     double width = this->GetWidth(cellIndex);
+    PointT q = point;
+    this->WrapPeriodicPoint(q);
+    if(this->HasPeriodicBoundaries())
+    {
+        PointT L = this->ur_ - this->ll_;
+        typename PointT::coord_type deltas[3] = {q.x - this->del_.points_[cellIndex].x, q.y - this->del_.points_[cellIndex].y, q.z - this->del_.points_[cellIndex].z};
+        typename PointT::coord_type lengths[3] = {L.x, L.y, L.z};
+        typename PointT::coord_type *qCoords[3] = {&q.x, &q.y, &q.z};
+        for(size_t d = 0; d < 3; ++d)
+        {
+            if(this->periodic_[d])
+            {
+                *qCoords[d] -= lengths[d] * std::nearbyint(deltas[d] / lengths[d]);
+            }
+        }
+    }
     for(size_t faceIdx : this->FacesInCell_[cellIndex])
     {
         const auto &[n1, n2] = this->GetFaceNeighbors(faceIdx);
         PointT normal = (n2 == cellIndex) ? del_.points_[n2] - del_.points_[n1]
                                           : del_.points_[n1] - del_.points_[n2];
         PointT mid = (del_.points_[n1] + del_.points_[n2]) * 0.5;
-        double dot = ScalarProd(normal, point - mid);
+        double dot = ScalarProd(normal, q - mid);
         if(dot < -1e-12 * width)
         {
             size_t neighbor = (n1 == cellIndex) ? n2 : n1;
@@ -5910,18 +6937,23 @@ bool Voronoi3D<PointT>::IsPointOutsideBox(const PointT &point) const
 template <typename PointT>
 bool Voronoi3D<PointT>::BoundaryFace(std::size_t index) const
 {
+    size_t other = std::max(FaceNeighbors_[index].first, FaceNeighbors_[index].second);
+    if(other >= Norg_ && IsPeriodicImage(other))
+    {
+        return false;
+    }
     if (FaceNeighbors_[index].first >= Norg_ || FaceNeighbors_[index].second >= Norg_)
     {
 #ifdef MADVORO_WITH_MPI
         if(box_faces_.empty())
         {
-            if (PointInDomain(ll_, ur_, del_.points_[std::max(FaceNeighbors_[index].first, FaceNeighbors_[index].second)]))
+            if (PointInDomain(ll_, ur_, del_.points_[other]))
                 return false;
             else
                 return true;
         }
         else
-            if(PointInPoly(box_faces_, del_.points_[std::max(FaceNeighbors_[index].first, FaceNeighbors_[index].second)]))
+            if(PointInPoly(box_faces_, del_.points_[other]))
                 return false;
             else
 #endif
@@ -6267,7 +7299,6 @@ void Voronoi3D<PointT>::SetBox(const PointT &ll, const PointT &ur)
     this->ll_ = ll;
     this->ur_ = ur;
     this->box_faces_ = BuildBox(this->ll_, this->ur_);
-    this->SyncWave2BModes();
     #ifdef MADVORO_WITH_MPI
         this->pointsManager = std::make_shared<HilbertPointsManager<PointT, VoronoiPayload<PointT>>>(this->ll_, this->ur_, MPI_COMM_WORLD);
         // this->radiuses.clear();

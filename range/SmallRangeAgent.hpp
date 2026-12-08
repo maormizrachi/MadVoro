@@ -18,10 +18,8 @@
 #endif // MADVORO_WITH_MPI
 
 #include "RangeQueryData.h"
-#include "ClosestRanksMode.hpp"
 #include "FlatOctTreeFinder.hpp"
-#include <sstream>
-#include <string>
+#include <array>
 
 template <typename PointT>
 struct SmallRangeQueryData : public RangeQueryData<PointT>
@@ -53,6 +51,7 @@ struct SmallRangeQueryData : public RangeQueryData<PointT>
             bytes += serializer->insert(this->pointIdx);
             bytes += serializer->insert(this->center);
             bytes += serializer->insert(this->radius);
+            bytes += DumpImageTranslation(serializer, this->imageTranslation);
             bytes += serializer->insert(this->maxPointsToGet);
             return bytes;
         }
@@ -63,6 +62,7 @@ struct SmallRangeQueryData : public RangeQueryData<PointT>
             bytes += serializer->extract(this->pointIdx, byteOffset);
             bytes += serializer->extract(this->center, byteOffset + bytes);
             bytes += serializer->extract(this->radius, byteOffset + bytes);
+            bytes += LoadImageTranslation(serializer, byteOffset + bytes, this->imageTranslation);
             bytes += serializer->extract(this->maxPointsToGet, byteOffset + bytes);
             return bytes;
         }
@@ -89,59 +89,38 @@ private:
 
     public:
         #ifdef MADVORO_WITH_MPI
-            SmallRangeAnswerAgent(const RangeFinder<PointT> *rangeFinder, SentPointsContainer &pointsContainer,
-                                  const MPI_Comm &comm = MPI_COMM_WORLD,
-                                  const MadVoro::FlatOctTreeFinder<PointT> *flatFinder = nullptr, int flatMode = 0):
-                rangeFinder(rangeFinder), pointsContainer(pointsContainer),
-                flatFinder_(flatFinder), flatMode_(flatMode)
+            SmallRangeAnswerAgent(SentPointsContainer &pointsContainer,
+                                  const MadVoro::FlatOctTreeFinder<PointT> *flatFinder,
+                                  const MPI_Comm &comm = MPI_COMM_WORLD):
+                pointsContainer(pointsContainer), flatFinder_(flatFinder)
             { (void)comm; }
         #else // MADVORO_WITH_MPI
-            SmallRangeAnswerAgent(const RangeFinder<PointT> *rangeFinder,
-                                  const MadVoro::FlatOctTreeFinder<PointT> *flatFinder = nullptr, int flatMode = 0):
-                rangeFinder(rangeFinder), flatFinder_(flatFinder), flatMode_(flatMode)
+            explicit SmallRangeAnswerAgent(const MadVoro::FlatOctTreeFinder<PointT> *flatFinder):
+                flatFinder_(flatFinder)
             {}
         #endif // MADVORO_WITH_MPI
 
-        inline size_t GetVerifyMismatches() const { return this->verifyMismatches_; }
-        inline const std::string &GetVerifyFirstMismatch() const { return this->verifyFirstMismatch_; }
-
-        std::vector<size_t> selfAnswer(const SmallRangeQueryData<PointT> &query, std::unordered_set<size_t> &ignore)
-        {
-            std::vector<size_t> indicesResult = this->rangeFinder->range(PointT(query.center.x, query.center.y, query.center.z), query.radius, query.maxPointsToGet, ignore);
-            ignore.insert(indicesResult.begin(), indicesResult.end());
-            return indicesResult;
-        }
-
-        void selfAnswerBitset(const SmallRangeQueryData<PointT> &query, MadVoro::DensePointBitset &ignore,
+        void selfAnswerBitset(const SmallRangeQueryData<PointT> &query,
+                              std::array<MadVoro::DensePointBitset, NUM_IMAGE_CODES> &ignoreBitsets,
+                              size_t pointCount,
                               std::vector<size_t> &out)
         {
+            const int code = ImageCode(query.imageTranslation);
+            MadVoro::DensePointBitset &ignore = ignoreBitsets[code];
+            const MadVoro::DensePointBitset *ignorePtr = (ignore.Size() == 0) ? nullptr : &ignore;
             this->flatFinder_->RangeWithBitset(
                 PointT(query.center.x, query.center.y, query.center.z),
-                query.radius, query.maxPointsToGet, &ignore, out);
-            for(const size_t idx : out)
+                query.radius, query.maxPointsToGet, ignorePtr, out);
+            if(!out.empty())
             {
-                ignore.Set(idx);
-            }
-        }
-
-        void selfAnswerVerified(const SmallRangeQueryData<PointT> &query,
-                                std::unordered_set<size_t> &refIgnore,
-                                MadVoro::DensePointBitset &fastIgnore,
-                                std::vector<size_t> &out)
-        {
-            const PointT center(query.center.x, query.center.y, query.center.z);
-            this->flatFinder_->RangeWithBitset(
-                center, query.radius, query.maxPointsToGet, &fastIgnore, this->queryIndicesScratch_);
-            out = this->rangeFinder->range(center, query.radius, query.maxPointsToGet, refIgnore);
-            if(this->queryIndicesScratch_ != out)
-            {
-                this->RecordVerifyMismatch("small self answer", -1, query.pointIdx,
-                                           this->queryIndicesScratch_.size(), out.size());
-            }
-            for(const size_t idx : out)
-            {
-                refIgnore.insert(idx);
-                fastIgnore.Set(idx);
+                if(ignore.Size() == 0)
+                {
+                    ignore.Reset(pointCount);
+                }
+                for(const size_t idx : out)
+                {
+                    ignore.Set(idx);
+                }
             }
         }
 
@@ -149,93 +128,31 @@ private:
             std::vector<PointT> answer(const SmallRangeQueryData<PointT> &query, int _rank) override
             {
                 const PointT center(query.center.x, query.center.y, query.center.z);
-                if(this->flatMode_ == 1 && this->flatFinder_ != nullptr)
-                {
-                    const MadVoro::DensePointBitset *ignore = this->pointsContainer.getSentBitsetRank(_rank);
-                    this->flatFinder_->RangeWithBitset(
-                        center, query.radius, query.maxPointsToGet, ignore, this->queryIndicesScratch_);
-                    this->pointsContainer.addPointsAsSentBitset(
-                        _rank, this->queryIndicesScratch_, this->addedIndicesScratch_);
-                    std::vector<PointT> result;
-                    result.reserve(this->addedIndicesScratch_.size());
-                    for(const size_t pointIdx : this->addedIndicesScratch_)
-                    {
-                        result.push_back(this->flatFinder_->getPoint(pointIdx));
-                    }
-                    return result;
-                }
-                if(this->flatMode_ == 2 && this->flatFinder_ != nullptr)
-                {
-                    const MadVoro::DensePointBitset *bitsetIgnore = this->pointsContainer.getSentBitsetRank(_rank);
-                    this->flatFinder_->RangeWithBitset(
-                        center, query.radius, query.maxPointsToGet, bitsetIgnore, this->queryIndicesScratch_);
-                    const SentPointsContainer::PointsSet &hashIgnore =
-                        this->pointsContainer.getSentDataSetRank(_rank);
-                    std::vector<size_t> refIndices =
-                        this->rangeFinder->range(center, query.radius, query.maxPointsToGet, hashIgnore);
-                    if(this->queryIndicesScratch_ != refIndices)
-                    {
-                        this->RecordVerifyMismatch("small remote answer", _rank, query.pointIdx,
-                                                   this->queryIndicesScratch_.size(), refIndices.size());
-                    }
-                    bool bitsetMismatch = false;
-                    this->pointsContainer.addPointsAsSentVerified(
-                        _rank, refIndices, this->addedIndicesScratch_, bitsetMismatch);
-                    if(bitsetMismatch)
-                    {
-                        this->RecordVerifyMismatch("small remote sent-bitset", _rank, query.pointIdx,
-                                                   this->queryIndicesScratch_.size(), refIndices.size());
-                    }
-                    std::vector<PointT> result;
-                    result.reserve(this->addedIndicesScratch_.size());
-                    for(const size_t pointIdx : this->addedIndicesScratch_)
-                    {
-                        result.push_back(this->rangeFinder->getPoint(pointIdx));
-                    }
-                    return result;
-                }
-
+                const int code = ImageCode(query.imageTranslation);
+                const MadVoro::DensePointBitset *ignore =
+                    this->pointsContainer.getSentBitsetRank(_rank, code);
+                this->flatFinder_->RangeWithBitset(
+                    center, query.radius, query.maxPointsToGet, ignore, this->queryIndicesScratch_);
+                this->pointsContainer.addPointsAsSentBitset(
+                    _rank, this->queryIndicesScratch_, this->addedIndicesScratch_, code);
                 std::vector<PointT> result;
-                std::vector<size_t> indicesResult;
-
-                const SentPointsContainer::PointsSet &ignore = this->pointsContainer.getSentDataSetRank(_rank);
-
-                indicesResult = this->rangeFinder->range(center, query.radius, query.maxPointsToGet, ignore);
-                indicesResult = this->pointsContainer.addPointsAsSent(_rank, indicesResult);
-
-                result.reserve(indicesResult.size());
-                for(const size_t &pointIdx : indicesResult)
+                result.reserve(this->addedIndicesScratch_.size());
+                for(const size_t pointIdx : this->addedIndicesScratch_)
                 {
-                    result.push_back(this->rangeFinder->getPoint(pointIdx));
+                    const PointT &pt = this->flatFinder_->getPoint(pointIdx);
+                    result.push_back((code == ZERO_IMAGE_CODE) ? pt : (pt + query.imageTranslation));
                 }
                 return result;
             }
         #endif // MADVORO_WITH_MPI
 
     private:
-        void RecordVerifyMismatch(const char *kind, int rank, size_t pointIdx,
-                                  size_t fastCount, size_t refCount)
-        {
-            if(this->verifyMismatches_ == 0)
-            {
-                std::ostringstream text;
-                text << kind << " rank=" << rank << " point=" << pointIdx
-                     << " fast_count=" << fastCount << " ref_count=" << refCount;
-                this->verifyFirstMismatch_ = text.str();
-            }
-            ++this->verifyMismatches_;
-        }
-
-        const RangeFinder<PointT> *rangeFinder;
         #ifdef MADVORO_WITH_MPI
             SentPointsContainer &pointsContainer;
         #endif // MADVORO_WITH_MPI
         const MadVoro::FlatOctTreeFinder<PointT> *flatFinder_ = nullptr;
-        int flatMode_ = 0;
         std::vector<size_t> queryIndicesScratch_;
         std::vector<size_t> addedIndicesScratch_;
-        size_t verifyMismatches_ = 0;
-        std::string verifyFirstMismatch_;
     };
     
     #ifdef MADVORO_WITH_MPI
@@ -281,26 +198,21 @@ public:
     using _set = std::unordered_set<T>;
 
     #ifdef MADVORO_WITH_MPI
-        SmallRangeAgent(const RangeFinder<PointT> *rangeFinder,
-                        const std::shared_ptr<EnvironmentAgent<PointT>> &envAgent,
-                        SentPointsContainer &pointsContainer, const MPI_Comm &comm = MPI_COMM_WORLD,
-                        const MadVoro::FlatOctTreeFinder<PointT> *flatFinder = nullptr,
-                        int flatLocalTreeMode = 0):
+        SmallRangeAgent(const std::shared_ptr<EnvironmentAgent<PointT>> &envAgent,
+                        SentPointsContainer &pointsContainer,
+                        const MadVoro::FlatOctTreeFinder<PointT> *flatFinder,
+                        const MPI_Comm &comm = MPI_COMM_WORLD):
             pointsContainer(pointsContainer)
     #else // MADVORO_WITH_MPI
-        SmallRangeAgent(const RangeFinder<PointT> *rangeFinder,
-                        const MadVoro::FlatOctTreeFinder<PointT> *flatFinder = nullptr, int flatLocalTreeMode = 0)
+        explicit SmallRangeAgent(const MadVoro::FlatOctTreeFinder<PointT> *flatFinder)
     #endif // MADVORO_WITH_MPI
     {
         #ifdef MADVORO_WITH_MPI
-            this->ansAgent = new SmallRangeAnswerAgent(
-                rangeFinder, pointsContainer, comm, flatFinder, flatLocalTreeMode);
+            this->ansAgent = new SmallRangeAnswerAgent(pointsContainer, flatFinder, comm);
             this->talkAgent = new SmallRangeTalkAgent(envAgent, comm);
             this->queryAgent = new BuffersManagerQueryAgent<SmallRangeQueryData<PointT>, PointT>(this->talkAgent, this->ansAgent, false /* dont send messages to self */, comm);
-            this->queryAgent->SetFlatRoutingMode(MadVoro::GetFlatRoutingMode());
-            // this->queryAgent = new BusyWaitQueryAgent<SmallRangeQueryData<PointT>, PointT>(this->talkAgent, this->ansAgent, false /* dont send messages to self */, comm);
         #else // MADVORO_WITH_MPI
-            this->ansAgent = new SmallRangeAnswerAgent(rangeFinder, flatFinder, flatLocalTreeMode);
+            this->ansAgent = new SmallRangeAnswerAgent(flatFinder);
         #endif // MADVORO_WITH_MPI
     }
 
@@ -313,39 +225,12 @@ public:
         delete this->ansAgent;
     }
 
-    std::vector<std::vector<size_t>> selfBatchAnswer(const std::vector<SmallRangeQueryData<PointT>> &smallQueriesBatch, _set<size_t> &ignore)
-    {
-        std::vector<std::vector<size_t>> result;
-        for(const SmallRangeQueryData<PointT> &query : smallQueriesBatch)
-        {
-            result.emplace_back(this->ansAgent->selfAnswer(query, ignore));
-        }
-        return result;
-    }
-
     inline void selfAnswerBitset(const SmallRangeQueryData<PointT> &query,
-                                 MadVoro::DensePointBitset &ignore,
+                                 std::array<MadVoro::DensePointBitset, NUM_IMAGE_CODES> &ignoreBitsets,
+                                 size_t pointCount,
                                  std::vector<size_t> &out)
     {
-        this->ansAgent->selfAnswerBitset(query, ignore, out);
-    }
-
-    inline void selfAnswerVerified(const SmallRangeQueryData<PointT> &query,
-                                   _set<size_t> &refIgnore,
-                                   MadVoro::DensePointBitset &fastIgnore,
-                                   std::vector<size_t> &out)
-    {
-        this->ansAgent->selfAnswerVerified(query, refIgnore, fastIgnore, out);
-    }
-
-    inline size_t GetFlatTreeVerifyMismatches() const
-    {
-        return this->ansAgent->GetVerifyMismatches();
-    }
-
-    inline const std::string &GetFlatTreeVerifyFirstMismatch() const
-    {
-        return this->ansAgent->GetVerifyFirstMismatch();
+        this->ansAgent->selfAnswerBitset(query, ignoreBitsets, pointCount, out);
     }
 
     #ifdef MADVORO_WITH_MPI

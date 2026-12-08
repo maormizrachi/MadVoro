@@ -16,8 +16,8 @@
 
 namespace MadVoro
 {
-    // Dense bitset over local owned point indices [0, NumBits), replacing std::unordered_set<size_t>
-    // for self-ignore and per-rank sent-point tracking in MADVORO_FLAT_LOCAL_TREE modes 1 and 2.
+    // Dense bitset over local owned point indices [0, NumBits), used for self-ignore
+    // and per-rank sent-point tracking.
     class DensePointBitset
     {
     public:
@@ -32,6 +32,15 @@ namespace MadVoro
         {
             NumBits_ = NumBits;
             Words_.assign((NumBits + 63u) >> 6u, std::uint64_t{0});
+        }
+
+        inline void EnsureCapacity(std::size_t MinBits)
+        {
+            if(MinBits > NumBits_)
+            {
+                NumBits_ = MinBits;
+                Words_.resize((MinBits + 63u) >> 6u, std::uint64_t{0});
+            }
         }
 
         inline void Clear()

@@ -44,11 +44,6 @@ using std::string;
 
 namespace
 {
-inline bool SameDoubleBits(double const Left, double const Right)
-{
-    return std::memcmp(&Left, &Right, sizeof(double)) == 0;
-}
-
 template <typename PointT>
 bool InsideBigTetra(PointT const& tocheck, vector<PointT> const& cor, size_t Norg)
 {
@@ -205,6 +200,19 @@ public:
    */ 
   void Build(vector<PointT> const& points, PointT const& maxv, PointT const& minv, std::vector<size_t> &order);
 
+  /*! \brief Build triangulation of points and extra points in one pass. The extra points are stored after the bounding
+    tetrahedron, as BuildExtra stores them, but they are inserted together with the points, in the given order. This lets
+    a caller interleave each point with points that depend on it (e.g. its mirror images), which keeps every insertion
+    local where inserting them afterwards would re-triangulate large regions.
+    \param points Mesh generating points
+    \param extras Extra points
+    \param maxv Bounding point (must bound the extra points too)
+    \param minv Bounding point
+    \param order Insertion order: indices 0..N-1 are points, N..N+M-1 are extras; every index exactly once
+   */
+  void BuildWithExtras(vector<PointT> const& points, vector<PointT> const& extras, PointT const& maxv, PointT const& minv,
+    std::vector<size_t> const& order);
+
   /*! \brief Add new points and rebuild
     \param points New points
    */
@@ -226,16 +234,10 @@ public:
   //! \brief Clear data and release retained buffers
   void ReleaseMemory(void);
 
-  // Wave 2B M3 switch (0 off, 1 fast exact path, 2 verify fast vs reference bit-for-bit).
-  void SetDelaunayFastMode(int Mode)
-  {
-      if(Mode < 0 || Mode > 2)
-          throw std::invalid_argument("MADVORO_DELAUNAY_FAST must be 0, 1 or 2");
-      delaunayFastMode_ = Mode;
-  }
-  int GetDelaunayFastMode(void) const { return delaunayFastMode_; }
+  //! \brief Drops spare capacity of every container while keeping the mesh valid.
+  void ShrinkToFit(void);
 
-  // Wave 2B M4 circumcenter cache validity contract: invalidated on every write to tetras_[Index].
+  // Circumcenter cache validity contract: invalidated on every write to tetras_[Index].
   bool IsTetraCenterValid(std::size_t Index) const
   {
       return Index < tetraCenterValid_.size() &&
@@ -260,6 +262,8 @@ public:
       std::fill(tetraCenterValid_.begin(), tetraCenterValid_.end(), static_cast<std::uint8_t>(0));
   }
 private:
+  // Shared start of Build and BuildWithExtras: stores the points and the bounding tetrahedron
+  void InitializeBuild(vector<PointT> const& points, PointT const& maxv, PointT const& minv, std::size_t extraCount);
   struct BigTetraPlane
   {
       PointT Origin;
@@ -267,13 +271,11 @@ private:
       double S1 = 0.0;
   };
   void ComputeBigTetraPlanes(void);
-  bool InsideBigTetraFast(PointT const& ToCheck) const;
   bool CheckInsideBigTetra(PointT const& ToCheck) const;
   double EvalOrient3d(PointT const& pa, PointT const& pb, PointT const& pc, PointT const& pd);
   double EvalInsphere(PointT const& pa, PointT const& pb, PointT const& pc, PointT const& pd, PointT const& pe);
   void InsertPoint(std::size_t index);
   std::size_t Walk(std::size_t point, std::size_t first_guess);
-  std::size_t WalkFast(std::size_t point, std::size_t first_guess);
   void flip14(std::size_t point,std::size_t tetra);
   void flip23(std::size_t tetra0, std::size_t tetra1,std::size_t location0,bool flat_check);
   void flip32(std::size_t tetra0, std::size_t tetra1, std::size_t location0, std::size_t shared_loction, bool flat_check);
@@ -293,7 +295,6 @@ private:
   std::vector<std::uint8_t> tetraCenterValid_;
   std::array<BigTetraPlane, 4> bigTetraPlanes_;
   bool bigTetraPlanesValid_ = false;
-  int delaunayFastMode_ = 0;
 };
 
 template <typename PointT>
@@ -310,7 +311,6 @@ Delaunay3D<PointT>& Delaunay3D<PointT>::operator=(Delaunay3D<PointT> const& othe
     tetraCenterValid_ = other.tetraCenterValid_;
     bigTetraPlanes_ = other.bigTetraPlanes_;
     bigTetraPlanesValid_ = other.bigTetraPlanesValid_;
-    delaunayFastMode_ = other.delaunayFastMode_;
     return *this;
 }
 
@@ -335,8 +335,7 @@ Delaunay3D<PointT>::Delaunay3D(Delaunay3D<PointT> const& other)
       newtet_(Tetrahedron()),
       tetraCenterValid_(other.tetraCenterValid_),
       bigTetraPlanes_(other.bigTetraPlanes_),
-      bigTetraPlanesValid_(other.bigTetraPlanesValid_),
-      delaunayFastMode_(other.delaunayFastMode_)
+      bigTetraPlanesValid_(other.bigTetraPlanesValid_)
 {}
 
 template <typename PointT>
@@ -357,7 +356,7 @@ void Delaunay3D<PointT>::ComputeBigTetraPlanes(void)
 }
 
 template <typename PointT>
-bool Delaunay3D<PointT>::InsideBigTetraFast(PointT const& ToCheck) const
+bool Delaunay3D<PointT>::CheckInsideBigTetra(PointT const& ToCheck) const
 {
     if(!bigTetraPlanesValid_)
         return InsideBigTetra(ToCheck, points_, Norg_);
@@ -371,80 +370,16 @@ bool Delaunay3D<PointT>::InsideBigTetraFast(PointT const& ToCheck) const
 }
 
 template <typename PointT>
-bool Delaunay3D<PointT>::CheckInsideBigTetra(PointT const& ToCheck) const
-{
-    if(delaunayFastMode_ == 0)
-        return InsideBigTetra(ToCheck, points_, Norg_);
-    if(delaunayFastMode_ == 1)
-        return InsideBigTetraFast(ToCheck);
-    bool const FastRes = InsideBigTetraFast(ToCheck);
-    bool const RefRes = InsideBigTetra(ToCheck, points_, Norg_);
-    if(FastRes != RefRes)
-    {
-        std::ostringstream Msg;
-        Msg << "MADVORO_VERIFY_MISMATCH: Delaunay3D InsideBigTetra fast=" << FastRes << " ref=" << RefRes;
-        throw std::runtime_error(Msg.str());
-    }
-    return RefRes;
-}
-
-template <typename PointT>
 double Delaunay3D<PointT>::EvalOrient3d(PointT const& pa, PointT const& pb, PointT const& pc, PointT const& pd)
 {
-    if(delaunayFastMode_ == 0)
-    {
-        b4_temp_[0] = pa;
-        b4_temp_[1] = pb;
-        b4_temp_[2] = pc;
-        b4_temp_[3] = pd;
-        return orient3d(b4_temp_);
-    }
-    if(delaunayFastMode_ == 1)
-        return orient3d_direct(pa, pb, pc, pd);
-    double const FastVal = orient3d_direct(pa, pb, pc, pd);
-    b4_temp_[0] = pa;
-    b4_temp_[1] = pb;
-    b4_temp_[2] = pc;
-    b4_temp_[3] = pd;
-    double const RefVal = orient3d(b4_temp_);
-    if(!SameDoubleBits(FastVal, RefVal))
-    {
-        std::ostringstream Msg;
-        Msg << "MADVORO_VERIFY_MISMATCH: Delaunay3D orient3d_direct fast=" << FastVal << " ref=" << RefVal;
-        throw std::runtime_error(Msg.str());
-    }
-    return RefVal;
+    return orient3d_direct(pa, pb, pc, pd);
 }
 
 template <typename PointT>
 double Delaunay3D<PointT>::EvalInsphere(PointT const& pa, PointT const& pb, PointT const& pc,
                                         PointT const& pd, PointT const& pe)
 {
-    if(delaunayFastMode_ == 0)
-    {
-        b5_temp_[0] = pa;
-        b5_temp_[1] = pb;
-        b5_temp_[2] = pc;
-        b5_temp_[3] = pd;
-        b5_temp_[4] = pe;
-        return insphere(b5_temp_);
-    }
-    if(delaunayFastMode_ == 1)
-        return insphere_direct(pa, pb, pc, pd, pe);
-    double const FastVal = insphere_direct(pa, pb, pc, pd, pe);
-    b5_temp_[0] = pa;
-    b5_temp_[1] = pb;
-    b5_temp_[2] = pc;
-    b5_temp_[3] = pd;
-    b5_temp_[4] = pe;
-    double const RefVal = insphere(b5_temp_);
-    if(!SameDoubleBits(FastVal, RefVal))
-    {
-        std::ostringstream Msg;
-        Msg << "MADVORO_VERIFY_MISMATCH: Delaunay3D insphere_direct fast=" << FastVal << " ref=" << RefVal;
-        throw std::runtime_error(Msg.str());
-    }
-    return RefVal;
+    return insphere_direct(pa, pb, pc, pd, pe);
 }
 
 template <typename PointT>
@@ -895,30 +830,26 @@ void Delaunay3D<PointT>::BuildExtra(vector<PointT> const& points)
         return;
 
     std::vector<PointT> predicatePoints;
-    bool AllLatticeIntegers = true;
-    if(delaunayFastMode_ != 0)
+    std::size_t const TotalCount = (points_.size() - 4) + points.size();
+    bool AllLatticeIntegers = TotalCount >= 8;
+    auto const CheckLatticeRange = [&](PointT const* Data, std::size_t Count)
     {
-        std::size_t const TotalCount = (points_.size() - 4) + points.size();
-        AllLatticeIntegers = TotalCount >= 8;
-        auto const CheckLatticeRange = [&](PointT const* Data, std::size_t Count)
-        {
-            std::int64_t Dummy = 0;
-            for(std::size_t k = 0; AllLatticeIntegers && k < Count; ++k)
-                if(!lattice_integer(Data[k].x, Dummy) ||
-                   !lattice_integer(Data[k].y, Dummy) ||
-                   !lattice_integer(Data[k].z, Dummy))
-                    AllLatticeIntegers = false;
-        };
-        if(AllLatticeIntegers)
-            CheckLatticeRange(points_.data(), Norg_);
-        if(AllLatticeIntegers && points_.size() > Norg_ + 4)
-            CheckLatticeRange(points_.data() + Norg_ + 4, points_.size() - (Norg_ + 4));
-        if(AllLatticeIntegers)
-            CheckLatticeRange(points.data(), points.size());
-    }
-    if(delaunayFastMode_ != 1 || AllLatticeIntegers)
+        std::int64_t Dummy = 0;
+        for(std::size_t k = 0; AllLatticeIntegers && k < Count; ++k)
+            if(!lattice_integer(Data[k].x, Dummy) ||
+               !lattice_integer(Data[k].y, Dummy) ||
+               !lattice_integer(Data[k].z, Dummy))
+                AllLatticeIntegers = false;
+    };
+    if(AllLatticeIntegers)
+        CheckLatticeRange(points_.data(), Norg_);
+    if(AllLatticeIntegers && points_.size() > Norg_ + 4)
+        CheckLatticeRange(points_.data() + Norg_ + 4, points_.size() - (Norg_ + 4));
+    if(AllLatticeIntegers)
+        CheckLatticeRange(points.data(), points.size());
+    if(AllLatticeIntegers)
     {
-        predicatePoints.reserve((points_.size() - 4) + points.size());
+        predicatePoints.reserve(TotalCount);
         predicatePoints.insert(predicatePoints.end(), points_.begin(),
             points_.begin() + Norg_);
         predicatePoints.insert(predicatePoints.end(), points_.begin() + Norg_ + 4,
@@ -926,9 +857,6 @@ void Delaunay3D<PointT>::BuildExtra(vector<PointT> const& points)
         predicatePoints.insert(predicatePoints.end(), points.begin(), points.end());
     }
     LatticePredicateScope predicateScope(predicatePoints);
-    if(delaunayFastMode_ == 2 && !AllLatticeIntegers && predicateScope.active())
-        throw std::runtime_error(
-            "MADVORO_VERIFY_MISMATCH: Delaunay3D LatticePredicateScope short-circuit disagreed with reference");
     size_t Nstart = points_.size();
     points_.insert(points_.end(), points.begin(), points.end());
     size_t N = points.size();
@@ -948,11 +876,72 @@ void Delaunay3D<PointT>::Build(vector<PointT> const& points, PointT const& maxv,
     std::vector<size_t>& order)
 {
     LatticePredicateScope predicateScope(points);
+    InitializeBuild(points, maxv, minv, 0);
+    if(order.empty()) {
+        order = HilbertOrder3D(points);
+    }
+    if(predicateScope.active())
+        ShuffleDegenerateInsertionOrder(order);
+    for(std::size_t i = 0; i < Norg_; ++i) {
+        InsertPoint(order[i]);
+    }
+}
+
+template <typename PointT>
+void Delaunay3D<PointT>::BuildWithExtras(vector<PointT> const& points, vector<PointT> const& extras, PointT const& maxv, PointT const& minv,
+    std::vector<size_t> const& order)
+{
+    if(order.size() != points.size() + extras.size())
+    {
+        MadVoro::Exception::MadVoroException eo("Delaunay3D::BuildWithExtras: the order must list every point once");
+        eo.addEntry("order size", order.size());
+        eo.addEntry("points", points.size());
+        eo.addEntry("extras", extras.size());
+        throw eo;
+    }
+    std::vector<PointT> predicatePoints;
+    std::size_t const TotalCount = points.size() + extras.size();
+    bool AllLatticeIntegers = TotalCount >= 8;
+    auto const CheckLatticeRange = [&](PointT const* Data, std::size_t Count)
+    {
+        std::int64_t Dummy = 0;
+        for(std::size_t k = 0; AllLatticeIntegers && k < Count; ++k)
+            if(!lattice_integer(Data[k].x, Dummy) ||
+               !lattice_integer(Data[k].y, Dummy) ||
+               !lattice_integer(Data[k].z, Dummy))
+                AllLatticeIntegers = false;
+    };
+    if(AllLatticeIntegers)
+        CheckLatticeRange(points.data(), points.size());
+    if(AllLatticeIntegers)
+        CheckLatticeRange(extras.data(), extras.size());
+    if(AllLatticeIntegers)
+    {
+        predicatePoints.reserve(TotalCount);
+        predicatePoints.insert(predicatePoints.end(), points.begin(), points.end());
+        predicatePoints.insert(predicatePoints.end(), extras.begin(), extras.end());
+    }
+    LatticePredicateScope predicateScope(predicatePoints);
+    InitializeBuild(points, maxv, minv, extras.size());
+    std::size_t const Norg = Norg_;
+    // Extras go after the four bounding-tetrahedron vertices, where BuildExtra puts them
+    points_.insert(points_.end(), extras.begin(), extras.end());
+    std::vector<size_t> insertion(order);
+    if(predicateScope.active())
+        ShuffleDegenerateInsertionOrder(insertion);
+    for(std::size_t const index : insertion) {
+        InsertPoint(index < Norg ? index : index + 4);
+    }
+}
+
+template <typename PointT>
+void Delaunay3D<PointT>::InitializeBuild(vector<PointT> const& points, PointT const& maxv, PointT const& minv, std::size_t extraCount)
+{
     empty_tetras_.clear();
     std::size_t Norg = points.size();
     Norg_ = Norg;
     points_.clear();
-    points_.reserve(Norg + static_cast<std::size_t>(std::pow(Norg, 0.6666) * 14));
+    points_.reserve(Norg + extraCount + static_cast<std::size_t>(std::pow(Norg + extraCount, 0.6666) * 14));
     points_.assign(points.begin(), points.end());
     // Create bounding tetrahedron: equilateral-triangle base at z_base, apex above
     double const cx = 0.5 * (minv.x + maxv.x);
@@ -994,14 +983,6 @@ void Delaunay3D<PointT>::Build(vector<PointT> const& points, PointT const& maxv,
     last_checked_ = 0;
 
     assert(to_check_.empty());
-    if(order.empty()) {
-        order = HilbertOrder3D(points);
-    }
-    if(predicateScope.active())
-        ShuffleDegenerateInsertionOrder(order);
-    for(std::size_t i = 0; i < Norg; ++i) {
-        InsertPoint(order[i]);
-    }
 }
 
 template <typename PointT>
@@ -1209,153 +1190,36 @@ void Delaunay3D<PointT>::InsertPoint(std::size_t index)
         eo.addEntry("big tetra v3 z", points_[Norg_ + 3].z);
         throw eo;
     }
-    std::size_t to_split = 0;
-    if(delaunayFastMode_ == 0)
-        to_split = Walk(index, last_checked_);
-    else if(delaunayFastMode_ == 1)
-        to_split = WalkFast(index, last_checked_);
-    else
-    {
-        std::size_t const FastSplit = WalkFast(index, last_checked_);
-        std::size_t const RefSplit = Walk(index, last_checked_);
-        if(FastSplit != RefSplit)
-        {
-            std::ostringstream Msg;
-            Msg << "MADVORO_VERIFY_MISMATCH: Delaunay3D Walk mismatch for point " << index
-                << " fast=" << FastSplit << " ref=" << RefSplit;
-            throw std::runtime_error(Msg.str());
-        }
-        to_split = RefSplit;
-    }
+    std::size_t const to_split = Walk(index, last_checked_);
     last_checked_ = to_split;
     flip14(index, to_split);
     while(!to_check_.empty()) {
         std::size_t cur_check = to_check_.back();
         to_check_.pop_back();
-        if(delaunayFastMode_ == 0) {
-            size_t p_loc = 0;
-            GetPointLocationInTetra(tetras_[cur_check], index, p_loc);
-            std::size_t to_flip = tetras_[cur_check].neighbors[p_loc];
-            if(to_flip == outside_neighbor_ || (empty_tetras_.find(cur_check) != empty_tetras_.end()))
-                continue;
-            size_t other_point_loc = 0;
-            GetOppositePoint(tetras_[to_flip], cur_check, other_point_loc);
-            b5_temp_[4] = points_[tetras_[to_flip].points[other_point_loc]];
-            b5_temp_[0] = points_[tetras_[cur_check].points[0]];
-            b5_temp_[1] = points_[tetras_[cur_check].points[1]];
-            b5_temp_[2] = points_[tetras_[cur_check].points[2]];
-            b5_temp_[3] = points_[tetras_[cur_check].points[3]];
-            if(insphere(b5_temp_) < -0) {
-                FindFlip(cur_check, to_flip, index, p_loc, other_point_loc);
-            }
-        }
-        else {
-            Tetrahedron const& CurTet = tetras_[cur_check];
-            bool const FastEmpty = CurTet.isEmpty;
-            if(delaunayFastMode_ == 2) {
-                bool const RefEmpty = empty_tetras_.find(cur_check) != empty_tetras_.end();
-                if(FastEmpty != RefEmpty) {
-                    std::ostringstream Msg;
-                    Msg << "MADVORO_VERIFY_MISMATCH: Delaunay3D isEmpty mismatch at tetra " << cur_check
-                        << " fast=" << FastEmpty << " ref=" << RefEmpty;
-                    throw std::runtime_error(Msg.str());
-                }
-            }
-            if(FastEmpty)
-                continue;
-            size_t p_loc = 0;
-            GetPointLocationInTetra(CurTet, index, p_loc);
-            std::size_t to_flip = CurTet.neighbors[p_loc];
-            if(to_flip == outside_neighbor_)
-                continue;
-            size_t other_point_loc = 0;
-            GetOppositePoint(tetras_[to_flip], cur_check, other_point_loc);
-            double const InSphereVal = EvalInsphere(
-                points_[CurTet.points[0]],
-                points_[CurTet.points[1]],
-                points_[CurTet.points[2]],
-                points_[CurTet.points[3]],
-                points_[tetras_[to_flip].points[other_point_loc]]);
-            if(InSphereVal < -0) {
-                FindFlip(cur_check, to_flip, index, p_loc, other_point_loc);
-            }
+        Tetrahedron const& CurTet = tetras_[cur_check];
+        if(CurTet.isEmpty)
+            continue;
+        size_t p_loc = 0;
+        GetPointLocationInTetra(CurTet, index, p_loc);
+        std::size_t to_flip = CurTet.neighbors[p_loc];
+        if(to_flip == outside_neighbor_)
+            continue;
+        size_t other_point_loc = 0;
+        GetOppositePoint(tetras_[to_flip], cur_check, other_point_loc);
+        double const InSphereVal = EvalInsphere(
+            points_[CurTet.points[0]],
+            points_[CurTet.points[1]],
+            points_[CurTet.points[2]],
+            points_[CurTet.points[3]],
+            points_[tetras_[to_flip].points[other_point_loc]]);
+        if(InSphereVal < -0) {
+            FindFlip(cur_check, to_flip, index, p_loc, other_point_loc);
         }
     }
 }
 
 template <typename PointT>
 std::size_t Delaunay3D<PointT>::Walk(std::size_t point, std::size_t first_guess)
-{
-    bool good = false;
-    std::size_t cur_facet = first_guess;
-    std::size_t counter = 0;
-    b4_temp_[3] = points_[point];
-    const std::size_t walkLimit = std::min<std::size_t>(100000, tetras_.size() + 1);
-    while(!good) {
-        ++counter;
-        good = true;
-        for(size_t i = 0; i < 4; ++i) {
-            for(size_t j = 0; j < 3; j++)
-                b4_temp_[j] = points_[tetras_[cur_facet].points[(i + j + 1) % 4]];
-            int sign = 2 * static_cast<int>(i % 2) - 1;
-            if((orient3d(b4_temp_) * sign) > 0) {
-                good = false;
-                size_t old_facet = cur_facet;
-                cur_facet = tetras_[cur_facet].neighbors[i];
-                if(cur_facet == outside_neighbor_) {
-                    std::cout << "Walk wanted to goto outside neighbor" << std::endl;
-                    std::cout << "Total of " << Norg_ << " points" << std::endl;
-                    std::cout << "point " << point << " " << points_[point].x << " " << points_[point].y << " " << points_[point].z << " " << std::endl;
-                    std::cout << "Big tetrahedron " << points_[Norg_].x << " " << points_[Norg_].y << " " << points_[Norg_].z << " " << std::endl;
-                    std::cout << "Big tetrahedron " << points_[Norg_ + 1].x << " " << points_[Norg_ + 1].y << " " << points_[Norg_ + 1].z << " " << std::endl;
-                    std::cout << "Big tetrahedron " << points_[Norg_ + 2].x << " " << points_[Norg_ + 2].y << " " << points_[Norg_ + 2].z << " " << std::endl;
-                    std::cout << "Big tetrahedron " << points_[Norg_ + 3].x << " " << points_[Norg_ + 3].y << " " << points_[Norg_ + 3].z << " " << std::endl;
-                    std::cout << "Came from face " << old_facet << std::endl;
-                    for(size_t j = 0; j < 3; ++j)
-                        std::cout << "point " << tetras_[old_facet].points[(i + static_cast<size_t>(j) + 1) % 4] << " " << b4_temp_[j].x << " " << b4_temp_[j].y << " " << b4_temp_[j].z << std::endl;
-                    MadVoro::Exception::MadVoroException eo("Bad Walk");
-                    throw eo;
-                }
-                break;
-            }
-        }
-        if(counter >= walkLimit)
-        {
-            for(std::size_t tetraIdx = 0; tetraIdx < tetras_.size(); ++tetraIdx)
-            {
-                if(empty_tetras_.find(tetraIdx) != empty_tetras_.end())
-                    continue;
-
-                bool containsPoint = true;
-                for(size_t i = 0; i < 4; ++i)
-                {
-                    for(size_t j = 0; j < 3; j++)
-                        b4_temp_[j] = points_[tetras_[tetraIdx].points[(i + j + 1) % 4]];
-                    int sign = 2 * static_cast<int>(i % 2) - 1;
-                    if((orient3d(b4_temp_) * sign) > 0)
-                    {
-                        containsPoint = false;
-                        break;
-                    }
-                }
-
-                if(containsPoint)
-                    return tetraIdx;
-            }
-
-            MadVoro::Exception::MadVoroException eo("Delaunay walk did not converge");
-            eo.addEntry("point_index", point);
-            eo.addEntry("first_guess", first_guess);
-            throw eo;
-        }
-        // if (counter % 1000 == 0)
-        //     std::cout << "[Walk] point=" << point << " steps=" << counter << std::endl;
-    }
-    return cur_facet;
-}
-
-template <typename PointT>
-std::size_t Delaunay3D<PointT>::WalkFast(std::size_t point, std::size_t first_guess)
 {
     PointT const& TargetPoint = points_[point];
     bool good = false;
@@ -1426,17 +1290,7 @@ std::size_t Delaunay3D<PointT>::WalkFast(std::size_t point, std::size_t first_gu
         }
         if(counter >= walkLimit) {
             for(std::size_t tetraIdx = 0; tetraIdx < tetras_.size(); ++tetraIdx) {
-                bool const FastEmpty = tetras_[tetraIdx].isEmpty;
-                if(delaunayFastMode_ == 2) {
-                    bool const RefEmpty = empty_tetras_.find(tetraIdx) != empty_tetras_.end();
-                    if(FastEmpty != RefEmpty) {
-                        std::ostringstream Msg;
-                        Msg << "MADVORO_VERIFY_MISMATCH: Delaunay3D Walk fallback isEmpty mismatch at tetra "
-                            << tetraIdx << " fast=" << FastEmpty << " ref=" << RefEmpty;
-                        throw std::runtime_error(Msg.str());
-                    }
-                }
-                if(FastEmpty)
+                if(tetras_[tetraIdx].isEmpty)
                     continue;
                 Tetrahedron const& Cand = tetras_[tetraIdx];
                 bool containsPoint = true;
@@ -1649,6 +1503,18 @@ void Delaunay3D<PointT>::Clean(void)
     newTetras_.clear();
     tetraCenterValid_.clear();
     bigTetraPlanesValid_ = false;
+}
+
+template <typename PointT>
+void Delaunay3D<PointT>::ShrinkToFit(void)
+{
+    tetras_.shrink_to_fit();
+    tetraCenterValid_.shrink_to_fit();
+    points_.shrink_to_fit();
+    empty_tetras_.shrink_to_fit();
+    changed_tetras_.shrink_to_fit();
+    newTetras_.shrink_to_fit();
+    to_check_.shrink_to_fit();
 }
 
 template <typename PointT>

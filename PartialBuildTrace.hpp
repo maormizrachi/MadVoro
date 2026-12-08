@@ -93,7 +93,6 @@ namespace PartialBuildTraceDetail {
     X(StageGhostsS, "stage_ghosts_s") \
     X(StageVoronoiS, "stage_voronoi_s") \
     X(TraceOverheadS, "trace_overhead_s") \
-    X(ClosestRanksMode, "closest_ranks_mode") \
     X(RoutingLeaves, "routing_leaves") \
     X(GhostSetDigest, "ghost_set_digest")
 
@@ -165,14 +164,12 @@ namespace PartialBuildTraceDetail {
     X(QueryBytesRecv, "query_bytes_recv") \
     X(QueryDispatchSize, "query_dispatch_size") \
     X(QueryDispatchTimer, "query_dispatch_timer") \
-    X(QueryDispatchFlush, "query_dispatch_flush") \
     X(AnswerMsgsSent, "answer_msgs_sent") \
     X(AnswerBytesSent, "answer_bytes_sent") \
     X(AnswerMsgsRecv, "answer_msgs_recv") \
     X(AnswerBytesRecv, "answer_bytes_recv") \
     X(AnswerDispatchSize, "answer_dispatch_size") \
-    X(AnswerDispatchTimer, "answer_dispatch_timer") \
-    X(AnswerDispatchFlush, "answer_dispatch_flush")
+    X(AnswerDispatchTimer, "answer_dispatch_timer")
 
 #define MADVORO_PBT_ENUM_ENTRY(Id, Name) Id,
 #define MADVORO_PBT_NAME_ENTRY(Id, Name) Name,
@@ -318,7 +315,6 @@ inline void AddBatchTrace(RoundRecord &Round, std::size_t Base, const QueryBatch
     Round[Base + QueryBytesRecv] += static_cast<double>(Queries.BytesReceived);
     Round[Base + QueryDispatchSize] += static_cast<double>(Queries.DispatchBySize);
     Round[Base + QueryDispatchTimer] += static_cast<double>(Queries.DispatchByTimer);
-    Round[Base + QueryDispatchFlush] += static_cast<double>(Queries.DispatchByFlush);
     const BuffersManagerTrace &Answers = Batch.AnswerManager;
     Round[Base + AnswerMsgsSent] += static_cast<double>(Answers.MessagesSent);
     Round[Base + AnswerBytesSent] += static_cast<double>(Answers.BytesSent);
@@ -326,7 +322,6 @@ inline void AddBatchTrace(RoundRecord &Round, std::size_t Base, const QueryBatch
     Round[Base + AnswerBytesRecv] += static_cast<double>(Answers.BytesReceived);
     Round[Base + AnswerDispatchSize] += static_cast<double>(Answers.DispatchBySize);
     Round[Base + AnswerDispatchTimer] += static_cast<double>(Answers.DispatchByTimer);
-    Round[Base + AnswerDispatchFlush] += static_cast<double>(Answers.DispatchByFlush);
 }
 #endif // MADVORO_WITH_MPI
 
