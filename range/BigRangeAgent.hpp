@@ -17,6 +17,7 @@
 #endif // MADVORO_WITH_MPI
 
 #include "RangeQueryData.h"
+#include "ParallelAnswers.hpp"
 
 template <typename PointT>
 struct BigRangeQueryData : public RangeQueryData<PointT>
@@ -90,13 +91,19 @@ private:
         #endif // MADVORO_WITH_MPI
         {}
 
-        std::vector<size_t> selfAnswer(const BigRangeQueryData<PointT> &query, std::array<std::unordered_set<size_t>, NUM_IMAGE_CODES> &ignoreSets)
+        // the point in the query's sphere closest to its point that `ignore` does not have (if any)
+        std::vector<size_t> Find(const BigRangeQueryData<PointT> &query, const std::unordered_set<size_t> &ignore) const
         {
-            int code = ImageCode(query.imageTranslation);
-            std::unordered_set<size_t> &ignore = ignoreSets[code];
-            std::vector<size_t> indicesResult = this->rangeFinder->closestPointInSphere(PointT(query.center.x, query.center.y, query.center.z), query.radius, PointT(query.originalPoint.x, query.originalPoint.y, query.originalPoint.z), ignore);
-            ignore.insert(indicesResult.begin(), indicesResult.end());
-            return indicesResult;
+            return this->rangeFinder->closestPointInSphere(PointT(query.center.x, query.center.y, query.center.z), query.radius, PointT(query.originalPoint.x, query.originalPoint.y, query.originalPoint.z), ignore);
+        }
+
+        // the answers to the rank's own queries, as one after the other would (an answer has at most one point: one taken before is asked again)
+        std::vector<std::vector<size_t>> selfBatchAnswer(const std::vector<BigRangeQueryData<PointT>> &queries, std::array<std::unordered_set<size_t>, NUM_IMAGE_CODES> &ignoreSets)
+        {
+            return range_detail::ParallelAnswers(queries.size(), [&](std::size_t i, const std::unordered_set<size_t> &ignore) { return this->Find(queries[i], ignore); }, [&](std::size_t i) -> std::unordered_set<size_t> & { return ignoreSets[ImageCode(queries[i].imageTranslation)]; }, [](std::size_t) { return std::size_t(1); }, [](std::size_t, std::vector<size_t> &found, std::unordered_set<size_t> &ignore)
+            {
+                ignore.insert(found.begin(), found.end());
+            });
         }
 
         #ifdef MADVORO_WITH_MPI
@@ -105,8 +112,7 @@ private:
                 int code = ImageCode(query.imageTranslation);
                 const SentPointsContainer::PointsSet &ignore = this->pointsContainer.getSentDataSetRank(_rank, code);
 
-                std::vector<size_t> indicesResult = this->rangeFinder->closestPointInSphere(PointT(query.center.x, query.center.y, query.center.z), query.radius, PointT(query.originalPoint.x, query.originalPoint.y, query.originalPoint.z), ignore);
-                indicesResult = this->pointsContainer.addPointsAsSent(_rank, indicesResult, code);
+                const std::vector<size_t> indicesResult = this->pointsContainer.addPointsAsSent(_rank, this->Find(query, ignore), code);
 
                 std::vector<PointT> result;
                 result.reserve(indicesResult.size());
@@ -308,12 +314,7 @@ public:
 
     std::vector<std::vector<size_t>> selfBatchAnswer(const std::vector<BigRangeQueryData<PointT>> &bigQueriesBatch, std::array<std::unordered_set<size_t>, NUM_IMAGE_CODES> &ignoreSets)
     {
-        std::vector<std::vector<size_t>> result;
-        for(const BigRangeQueryData<PointT> &query : bigQueriesBatch)
-        {
-            result.emplace_back(this->ansAgent->selfAnswer(query, ignoreSets));
-        }
-        return result;
+        return this->ansAgent->selfBatchAnswer(bigQueriesBatch, ignoreSets);
     }
 
     #ifdef MADVORO_WITH_MPI

@@ -182,9 +182,10 @@ if(MADVORO_WITH_VCL)
   target_include_directories(madvoro PUBLIC ${VCL_INCLUDE_DIR})
 endif()
 
-# The geometry stages (geometry/Geometry.cpp) are MadVoro's only VOLT loops: the only file that links VOLT::volt, so
-# with a CUDA or HIP Kokkos the only one Kokkos' compiler sees. It shares madvoro's definitions and dependencies.
-add_library(madvoro_geometry OBJECT geometry/Geometry.cpp)
+# The geometry stages (the Delaunay builder's, the clipping builder's and the face stage both share) are MadVoro's only
+# VOLT loops: the only files that link VOLT::volt, so with a CUDA or HIP Kokkos the only ones Kokkos' compiler sees.
+# They share madvoro's definitions and dependencies.
+add_library(madvoro_geometry OBJECT geometry/Geometry.cpp geometry/FaceStage.cpp geometry/ClipExecutor.cpp)
 set_target_properties(madvoro_geometry PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(madvoro_geometry PRIVATE $<TARGET_PROPERTY:madvoro,INTERFACE_INCLUDE_DIRECTORIES>)
 target_compile_definitions(madvoro_geometry PRIVATE $<TARGET_PROPERTY:madvoro,INTERFACE_COMPILE_DEFINITIONS>)

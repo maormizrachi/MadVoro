@@ -1,7 +1,7 @@
 // MadVoro's geometry gives exactly the same result wherever its loops run (VOLT's feature madvoro.geometry: on the
 // host's threads, and on the device when VOLT has Kokkos): the same circumcenters, faces, cell face lists, volumes
 // and centroids, bit for bit. Each case builds a mesh with the geometry on one backend, then recomputes its geometry
-// serially from the same flat mesh and compares.
+// serially from the same flat mesh (the Delaunay builder's raw faces, finished by the shared face stage) and compares.
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "regression_tests/lib/voronoi_test_common.hpp"
+#include "geometry/FaceStage.hpp"
 #include "geometry/Geometry.hpp"
 
 #ifdef MADVORO_WITH_MPI
@@ -85,14 +86,31 @@ std::size_t CompareWithSerial(const VoronoiGrid &grid)
     }
     serial.vertices = built.vertices;
 
-    VOLT::vector<std::uint8_t> looseAreaCut(meshView.pointCount);
-    for(flat_index_t p = 0; p < meshView.pointCount; ++p)
-        looseAreaCut[p] = (grid.IsPointOutsideBox(p) && !grid.IsPeriodicImage(p)) ? 1 : 0;
-    const MadVoro::Geometry::FaceBuildReport report = MadVoro::Geometry::ComputeFaces(mesh, built.cellOrder, looseAreaCut, serial);
+    // The raw faces, finished by the shared stage (the built tessellation numbers the ghosts right after the cells: the
+    // mesh has the bounding points between them)
+    const std::vector<flat_index_t> order(built.cellOrder.begin(), built.cellOrder.end());
+    MadVoro::Geometry::RawFaceArrays rawFaces;
+    const MadVoro::Geometry::FaceBuildReport report = MadVoro::Geometry::BuildRawFaces(mesh, order, rawFaces);
     differences += (report.result.error != MadVoro::Geometry::FaceBuildError::None);
-    MadVoro::Geometry::ComputeCellMoments(mesh, serial);
+    MadVoro::Geometry::RawFaces raw;
+    raw.points = &mesh.points;
+    raw.vertices = &serial.vertices;
+    raw.faces = &rawFaces;
+    raw.order = &order;
+    raw.cellCount = meshView.ownedCount;
+    raw.gapBegin = meshView.ownedCount;
+    raw.gapSize = 4;
+    VOLT::vector<std::uint8_t> looseAreaCut(meshView.pointCount - 4);
+    for(flat_index_t q = 0; q < looseAreaCut.size(); ++q)
+    {
+        const flat_index_t p = (q < meshView.ownedCount) ? q : q + 4;
+        looseAreaCut[q] = (grid.IsPointOutsideBox(p) && !grid.IsPeriodicImage(p)) ? 1 : 0;
+    }
+    MadVoro::Geometry::FaceStage stage;
+    FlatVoronoi finished;
+    differences += stage.Finish(raw, looseAreaCut, finished).Failed() ? 1 : 0;
 
-    const FlatVoronoi &recomputed = serial;
+    const FlatVoronoi &recomputed = finished;
     differences += CountDifferences(recomputed.faceNeighbor0, built.faceNeighbor0);
     differences += CountDifferences(recomputed.faceNeighbor1, built.faceNeighbor1);
     differences += CountDifferences(recomputed.faceVertexOffsets, built.faceVertexOffsets);
