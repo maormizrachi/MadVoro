@@ -201,6 +201,24 @@ public:
         this->points_.push_back(point);
     }
 
+    //! \brief Add of each of `points`; into an empty tree, on the host threads by `parallelFor` (the same tree)
+    template<typename ParallelFor>
+    void AddAll(const std::vector<PointT> &points, const ParallelFor &parallelFor)
+    {
+        if(not this->points_.empty() or points.empty())
+        {
+            for(const PointT &point : points)
+            {
+                this->Add(point);
+            }
+            return;
+        }
+        std::vector<IVec> values(points.size());
+        parallelFor(points.size(), [&](std::size_t i) { values[i] = IVec(points[i].x, points[i].y, points[i].z, this->firstIndex_ + i); });
+        this->tree_.insertParallel(values, parallelFor);
+        this->points_ = points;
+    }
+
     const std::vector<PointT> &Points() const
     {
         return this->points_;

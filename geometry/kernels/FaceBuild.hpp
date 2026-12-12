@@ -5,7 +5,7 @@
 
 #include "../FlatMesh.hpp"
 #include "../FlatVoronoi.hpp"
-#include "../../portability/Math.hpp"
+#include "VOLT/Math.hpp"
 
 namespace MadVoro
 {
@@ -63,7 +63,7 @@ struct FixedFaceScratch
     double areas[Capacity];
     flat_index_t accepted[AcceptedCapacity];
 
-    MADVORO_INLINE_FUNCTION FaceScratch View()
+    VOLT_INLINE_FUNCTION FaceScratch View()
     {
         FaceScratch view;
         view.fan = this->fan;
@@ -82,18 +82,18 @@ struct FixedFaceScratch
 
 namespace face_detail
 {
-    MADVORO_INLINE_FUNCTION double Norm(const FlatPoint &v)
+    VOLT_INLINE_FUNCTION double Norm(const FlatPoint &v)
     {
-        return Portable::Sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+        return VOLT::Sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
     }
 
-    MADVORO_INLINE_FUNCTION FlatPoint Scale(const FlatPoint &v, double s)
+    VOLT_INLINE_FUNCTION FlatPoint Scale(const FlatPoint &v, double s)
     {
         return FlatPoint{v.x * s, v.y * s, v.z * s};
     }
 
     //! \brief The next tetrahedron of the ring around edge (N0, N1), or false when there is none.
-    MADVORO_INLINE_FUNCTION bool NextLoopTetra(const FlatTetra &tetra, flat_index_t lastTetra, flat_index_t N0,
+    VOLT_INLINE_FUNCTION bool NextLoopTetra(const FlatTetra &tetra, flat_index_t lastTetra, flat_index_t N0,
                                                flat_index_t N1, flat_index_t &next)
     {
         int i = 0;
@@ -111,7 +111,7 @@ namespace face_detail
 
     /*! \brief Keeps the ring vertices that are not duplicates of the previous one.
         \return The largest squared edge length, at least R */
-    MADVORO_INLINE_FUNCTION double CleanDuplicates(const flat_index_t *fan, flat_index_t N, const FlatPoint *centers,
+    VOLT_INLINE_FUNCTION double CleanDuplicates(const flat_index_t *fan, flat_index_t N, const FlatPoint *centers,
                                                    flat_index_t *res, flat_index_t &resSize, double R,
                                                    double *diffs, FlatPoint *vtemp)
     {
@@ -124,7 +124,7 @@ namespace face_detail
         for(flat_index_t i = 0; i < N; ++i)
         {
             diffs[i] = Dot(vtemp[i], vtemp[i]);
-            R = Portable::Max(R, diffs[i]);
+            R = VOLT::Max(R, diffs[i]);
         }
         for(flat_index_t i = 0; i < N; ++i)
             if(diffs[i] > R * 1e-16)
@@ -133,7 +133,7 @@ namespace face_detail
     }
 
     //! \brief Area and centroid of a face, from a fan of triangles around its first vertex.
-    MADVORO_INLINE_FUNCTION void CalcFaceAreaCM(const flat_index_t *face, flat_index_t N, const FlatPoint *centers,
+    VOLT_INLINE_FUNCTION void CalcFaceAreaCM(const flat_index_t *face, flat_index_t N, const FlatPoint *centers,
                                                 FlatPoint *points, double *Atemp, double &Area, FlatPoint &CM)
     {
         for(flat_index_t i = 0; i < N; i++)
@@ -145,7 +145,7 @@ namespace face_detail
             const FlatPoint temp4{points[i + 1].x - points[0].x, points[i + 1].y - points[0].y, points[i + 1].z - points[0].z};
             const FlatPoint temp5{points[i + 2].x - points[0].x, points[i + 2].y - points[0].y, points[i + 2].z - points[0].z};
             const FlatPoint temp3 = Cross(temp4, temp5);
-            Atemp[i] = 0.3333333333333333 * 0.5 * Portable::Sqrt(Dot(temp3, temp3));
+            Atemp[i] = 0.3333333333333333 * 0.5 * VOLT::Sqrt(Dot(temp3, temp3));
         }
         double x = 0, y = 0, z = 0;
         for(flat_index_t i = 0; i < Nloop; i++)
@@ -162,11 +162,11 @@ namespace face_detail
             z += A * points[i + 2].z;
             Area += 3.0 * A;
         }
-        CM = Scale(FlatPoint{x, y, z}, 1.0 / (Area + Portable::DOUBLE_MIN * 100));
+        CM = Scale(FlatPoint{x, y, z}, 1.0 / (Area + VOLT::Smallest<double>() * 100));
     }
 
     //! \brief Orders the face vertices right handed with respect to `point`.
-    MADVORO_INLINE_FUNCTION FaceBuildError MakeRightHandFace(flat_index_t *face, flat_index_t N, const FlatPoint &point,
+    VOLT_INLINE_FUNCTION FaceBuildError MakeRightHandFace(flat_index_t *face, flat_index_t N, const FlatPoint &point,
                                                              const FlatPoint *centers, flat_index_t *temp,
                                                              double areascale)
     {
@@ -201,14 +201,14 @@ namespace face_detail
         return FaceBuildError::None;
     }
 
-    MADVORO_INLINE_FUNCTION void Erase(flat_index_t *list, flat_index_t &size, flat_index_t i)
+    VOLT_INLINE_FUNCTION void Erase(flat_index_t *list, flat_index_t &size, flat_index_t i)
     {
         for(flat_index_t j = i; j + 1 < size; ++j)
             list[j] = list[j + 1];
         --size;
     }
 
-    MADVORO_INLINE_FUNCTION FlatPoint CornerNormal(const flat_index_t *face, flat_index_t i, flat_index_t N,
+    VOLT_INLINE_FUNCTION FlatPoint CornerNormal(const flat_index_t *face, flat_index_t i, flat_index_t N,
                                                    const FlatPoint *centers)
     {
         return Cross(centers[face[i]] - centers[face[(N + i - 1) % N]],
@@ -218,7 +218,7 @@ namespace face_detail
     /*! \brief Removes face vertices that are collinear with their neighbors or bend
         against the face normal.
         \return False when fewer than three vertices would remain (the face is dropped) */
-    MADVORO_INLINE_FUNCTION bool CleanSameLine(flat_index_t *face, flat_index_t &size, const FlatPoint *centers,
+    VOLT_INLINE_FUNCTION bool CleanSameLine(flat_index_t *face, flat_index_t &size, const FlatPoint *centers,
                                                double *area_vec_temp, flat_index_t *old)
     {
         const flat_index_t N = size;
@@ -256,20 +256,21 @@ namespace face_detail
         FlatPoint good_normal = CornerNormal(face, max_index, N, centers);
         good_normal = Scale(good_normal, 1.0 / Norm(good_normal));
 
-        // Nindeces is only refreshed after an erase that does not end the loop, as before
+        // Nindeces follows every erase: an erase that ends the loop (the second to last
+        // vertex) must still count, or a face left with two vertices is kept
         flat_index_t Nindeces = size;
         for(flat_index_t i = 0; i < Nindeces; ++i)
         {
             FlatPoint normal_temp = CornerNormal(face, i, Nindeces, centers);
             const double area = Norm(normal_temp);
-            normal_temp = Scale(normal_temp, 1.0 / (100 * Portable::DOUBLE_MIN + area));
+            normal_temp = Scale(normal_temp, 1.0 / (100 * VOLT::Smallest<double>() + area));
             if((area < area_scale * small_fraction) || (Dot(normal_temp, good_normal) < 0.9999))
             {
                 Erase(face, size, i);
+                Nindeces = size;
                 if(i == size - 1)
                     break;
                 --i;
-                Nindeces = size;
             }
         }
 
@@ -290,10 +291,10 @@ namespace face_detail
                 if((area < area_scale * small_fraction) || Dot(normal_temp, good_normal) < 0.9999)
                 {
                     Erase(face, size, i);
+                    Nindeces = size;
                     if(i == size - 1)
                         break;
                     --i;
-                    Nindeces = size;
                 }
             }
         }
@@ -308,7 +309,7 @@ struct FaceCountSink
     flat_index_t faces = 0;
     flat_index_t vertices = 0;
 
-    MADVORO_INLINE_FUNCTION void Add(flat_index_t, flat_index_t, const flat_index_t *, flat_index_t vertexCount,
+    VOLT_INLINE_FUNCTION void Add(flat_index_t, flat_index_t, const flat_index_t *, flat_index_t vertexCount,
                                      double, const FlatPoint &)
     {
         ++this->faces;
@@ -324,7 +325,7 @@ struct FaceFillSink
     flat_index_t face = 0;
     flat_index_t vertex = 0;
 
-    MADVORO_INLINE_FUNCTION void Add(flat_index_t point, flat_index_t other, const flat_index_t *faceVertices,
+    VOLT_INLINE_FUNCTION void Add(flat_index_t point, flat_index_t other, const flat_index_t *faceVertices,
                                      flat_index_t vertexCount, double area, const FlatPoint &cm)
     {
         this->voronoi.faceNeighbor0[this->face] = point;
@@ -349,9 +350,9 @@ struct FaceFillSink
     \param centers Circumcenters, indexed by tetrahedron
     \param looseAreaCut Per point: 1 for a point outside the domain that is not a
            periodic image, whose faces use the looser small-area cut */
-MADVORO_HOST_DEVICE_TEMPLATE
+VOLT_HOST_DEVICE_TEMPLATE
 template<typename Sink>
-MADVORO_INLINE_FUNCTION FaceBuildResult BuildPointFaces(flat_index_t point, const FlatMeshView &mesh,
+VOLT_INLINE_FUNCTION FaceBuildResult BuildPointFaces(flat_index_t point, const FlatMeshView &mesh,
                                                         const FlatPoint *centers, const std::uint8_t *looseAreaCut,
                                                         const FaceScratch &s, Sink &sink)
 {
@@ -457,7 +458,7 @@ MADVORO_INLINE_FUNCTION FaceBuildResult BuildPointFaces(flat_index_t point, cons
 
 /*! \brief Moves a face centroid onto the plane that bisects the two points of the
     face (this prevents large face velocities for close by points). */
-MADVORO_INLINE_FUNCTION FlatPoint ProjectFaceCM(const FlatPoint &cm, const FlatPoint &p0, const FlatPoint &p1)
+VOLT_INLINE_FUNCTION FlatPoint ProjectFaceCM(const FlatPoint &cm, const FlatPoint &p0, const FlatPoint &p1)
 {
     FlatPoint mid = p0 + p1;
     mid = FlatPoint{mid.x * 0.5, mid.y * 0.5, mid.z * 0.5};

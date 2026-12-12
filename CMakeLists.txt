@@ -37,9 +37,6 @@ option(MADVORO_WITH_MPI   "Build with MPI support"   OFF)
 option(MADVORO_WITH_HDF5  "Build with HDF5 support"  OFF)
 option(MADVORO_WITH_VTK   "Build with VTK support"   OFF)
 option(MADVORO_WITH_VCL   "Build with VCL (Vector Class Library) support" OFF)
-option(MADVORO_WITH_GPU   "Build with Kokkos (GPU or host-thread) support" OFF)
-option(MADVORO_GEOMETRY_ON_HOST
-  "With MADVORO_WITH_GPU: run the geometry kernels on Kokkos' host execution space (e.g. OpenMP) instead of the default one (e.g. the GPU)" OFF)
 option(MADVORO_BUILD_EXAMPLES "Build example programs" OFF)
 option(MADVORO_BUILD_REGRESSION_TESTS "Build THUNDER regression test executables" OFF)
 option(MADVORO_USE_EXACT_INTEGER_FALLBACK
@@ -108,20 +105,6 @@ if(MADVORO_WITH_VCL)
   find_package(VCL REQUIRED)
 endif()
 
-if(MADVORO_WITH_GPU)
-  # launch_compiler keeps CMAKE_CXX_COMPILER (e.g. mpicxx) and redirects only
-  # Kokkos-dependent compiles/links to the compiler Kokkos was built with
-  # (nvcc_wrapper for CUDA, hipcc/amdclang++ for HIP).
-  find_package(Kokkos CONFIG QUIET COMPONENTS launch_compiler)
-  if(NOT Kokkos_FOUND)
-    message(FATAL_ERROR
-      "MADVORO_WITH_GPU needs a Kokkos installation, and none was found.\n"
-      "Point CMake at it, e.g. 'export Kokkos_ROOT=/path/to/kokkos/install' (or load a Kokkos module) "
-      "and re-run the build.")
-  endif()
-  message(STATUS "MadVoro Kokkos devices: ${Kokkos_DEVICES}; Kokkos compiler: ${Kokkos_CXX_COMPILER}")
-endif()
-
 # ---------- Library sources ----------
 set(MADVORO_SOURCES "")
 
@@ -161,6 +144,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/range/finders")
 endif()
 target_link_libraries(madvoro PUBLIC Boost::boost OpenMP::OpenMP_CXX)
 
+# ---------- VOLT: the loops of the build and its geometry, serially, on the host's threads or on a GPU ----------
+# Inside RICH, RICH adds VOLT first; standalone, install_deps.sh clones it into deps/VOLT (VOLT_WITH_KOKKOS selects
+# the GPU backend). Where each loop runs is configured at run time (features madvoro.build and madvoro.geometry).
+if(NOT TARGET VOLT::volt)
+  if(EXISTS "${_deps}/VOLT/CMakeLists.txt")
+    add_subdirectory("${_deps}/VOLT" "${CMAKE_BINARY_DIR}/deps/VOLT")
+  else()
+    find_package(VOLT CONFIG REQUIRED)
+  endif()
+endif()
+target_link_libraries(madvoro PUBLIC VOLT::volt_host)
+
 if(MADVORO_USE_EXACT_INTEGER_FALLBACK)
   target_compile_definitions(madvoro PUBLIC MADVORO_USE_EXACT_INTEGER_FALLBACK)
 endif()
@@ -187,39 +182,28 @@ if(MADVORO_WITH_VCL)
   target_include_directories(madvoro PUBLIC ${VCL_INCLUDE_DIR})
 endif()
 
-if(MADVORO_WITH_GPU)
-  target_compile_definitions(madvoro PUBLIC MADVORO_WITH_GPU)
-  if("OPENMP" IN_LIST Kokkos_DEVICES)
-    # A host compiler flag such as RICH's static "-lgomp" can hide libgomp from
-    # FindOpenMP, leaving OpenMP::OpenMP_CXX without it; link the runtime explicitly.
-    target_link_options(madvoro PUBLIC $<$<LINK_LANGUAGE:CXX>:-fopenmp>)
-  endif()
-  target_link_libraries(madvoro PUBLIC Kokkos::kokkos)
+# The geometry stages (geometry/Geometry.cpp) are MadVoro's only VOLT loops: the only file that links VOLT::volt, so
+# with a CUDA or HIP Kokkos the only one Kokkos' compiler sees. It shares madvoro's definitions and dependencies.
+add_library(madvoro_geometry OBJECT geometry/Geometry.cpp)
+set_target_properties(madvoro_geometry PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(madvoro_geometry PRIVATE $<TARGET_PROPERTY:madvoro,INTERFACE_INCLUDE_DIRECTORIES>)
+target_compile_definitions(madvoro_geometry PRIVATE $<TARGET_PROPERTY:madvoro,INTERFACE_COMPILE_DEFINITIONS>)
+target_compile_options(madvoro_geometry PRIVATE $<TARGET_PROPERTY:madvoro,INTERFACE_COMPILE_OPTIONS>)
+target_link_libraries(madvoro_geometry PRIVATE VOLT::volt Boost::boost)
+if(MADVORO_WITH_MPI)
+  target_link_libraries(madvoro_geometry PRIVATE MPI::MPI_CXX)
 endif()
-
-if(MADVORO_WITH_GPU AND MADVORO_GEOMETRY_ON_HOST)
-  # HostGeometryExecutor runs the kernels on Kokkos' host threads; the device
-  # executor is not built. Other Kokkos users (e.g. STORM) keep the default space.
-  target_compile_definitions(madvoro PUBLIC MADVORO_GEOMETRY_ON_HOST)
-  message(STATUS "MadVoro geometry kernels: Kokkos host execution space")
-elseif(MADVORO_WITH_GPU)
-  # The Kokkos geometry executor is a static library of its own, so that its objects
-  # join the final executable (which links Kokkos) even when madvoro is a shared
-  # library, and so that its compile options stay within its kernels.
-  add_library(madvoro_geometry STATIC geometry/KokkosGeometryExecutor.cpp)
-  set_target_properties(madvoro_geometry PROPERTIES POSITION_INDEPENDENT_CODE ON)
-  target_include_directories(madvoro_geometry PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-  target_compile_definitions(madvoro_geometry PUBLIC MADVORO_WITH_GPU)
-  # Bit-identical geometry on every backend: no fused multiply-adds in the kernels
-  # (the host code is built with -ffp-contract=off for the same reason).
+# Bit-identical geometry on every backend: no fused multiply-adds in the device's kernels (VOLT leaves them on unless
+# VOLT_STRICT_FP, which is for all of a build's loops; the host code is built with -ffp-contract=off for the same reason)
+if(VOLT_HAS_KOKKOS)
+  find_package(Kokkos CONFIG REQUIRED) # VOLT found it in its own directory: here for Kokkos_DEVICES
   if("CUDA" IN_LIST Kokkos_DEVICES)
     target_compile_options(madvoro_geometry PRIVATE --fmad=false -ffp-contract=off)
   else()
     target_compile_options(madvoro_geometry PRIVATE -ffp-contract=off)
   endif()
-  target_link_libraries(madvoro_geometry PUBLIC Kokkos::kokkos)
-  target_link_libraries(madvoro PUBLIC madvoro_geometry)
 endif()
+target_sources(madvoro PRIVATE $<TARGET_OBJECTS:madvoro_geometry>)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   if(MADVORO_BUILD_EXAMPLES OR MADVORO_BUILD_REGRESSION_TESTS)
@@ -241,9 +225,6 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   include(CMakePackageConfigHelpers)
 
   set(_madvoro_install_targets madvoro)
-  if(MADVORO_WITH_GPU)
-    list(APPEND _madvoro_install_targets madvoro_geometry)
-  endif()
   install(TARGETS ${_madvoro_install_targets}
     EXPORT MadVoroTargets
     LIBRARY  DESTINATION ${CMAKE_INSTALL_LIBDIR}

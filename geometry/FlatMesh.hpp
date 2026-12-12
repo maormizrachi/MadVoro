@@ -1,13 +1,15 @@
 #ifndef MADVORO_GEOMETRY_FLAT_MESH_HPP
 #define MADVORO_GEOMETRY_FLAT_MESH_HPP
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
 #include <vector>
 
-#include "../portability/KokkosTypes.hpp"
+#include "VOLT/Macros.hpp"
+#include "VOLT/Vector.hpp"
 
 namespace MadVoro
 {
@@ -28,27 +30,27 @@ struct FlatPoint
     double z;
 };
 
-MADVORO_INLINE_FUNCTION FlatPoint operator+(const FlatPoint &a, const FlatPoint &b)
+VOLT_INLINE_FUNCTION FlatPoint operator+(const FlatPoint &a, const FlatPoint &b)
 {
     return FlatPoint{a.x + b.x, a.y + b.y, a.z + b.z};
 }
 
-MADVORO_INLINE_FUNCTION FlatPoint operator-(const FlatPoint &a, const FlatPoint &b)
+VOLT_INLINE_FUNCTION FlatPoint operator-(const FlatPoint &a, const FlatPoint &b)
 {
     return FlatPoint{a.x - b.x, a.y - b.y, a.z - b.z};
 }
 
-MADVORO_INLINE_FUNCTION FlatPoint operator*(double s, const FlatPoint &a)
+VOLT_INLINE_FUNCTION FlatPoint operator*(double s, const FlatPoint &a)
 {
     return FlatPoint{s * a.x, s * a.y, s * a.z};
 }
 
-MADVORO_INLINE_FUNCTION double Dot(const FlatPoint &a, const FlatPoint &b)
+VOLT_INLINE_FUNCTION double Dot(const FlatPoint &a, const FlatPoint &b)
 {
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
-MADVORO_INLINE_FUNCTION FlatPoint Cross(const FlatPoint &a, const FlatPoint &b)
+VOLT_INLINE_FUNCTION FlatPoint Cross(const FlatPoint &a, const FlatPoint &b)
 {
     return FlatPoint{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
 }
@@ -86,43 +88,57 @@ struct FlatMeshView
     flat_index_t ownedCount = 0;
     flat_index_t tetraCount = 0;
 
-    MADVORO_INLINE_FUNCTION bool IsAlive(flat_index_t tetra) const
+    VOLT_INLINE_FUNCTION bool IsAlive(flat_index_t tetra) const
     {
         return this->tetras[tetra].points[0] != FLAT_INVALID_INDEX;
     }
 
-    MADVORO_INLINE_FUNCTION bool IsOwned(flat_index_t point) const
+    VOLT_INLINE_FUNCTION bool IsOwned(flat_index_t point) const
     {
         return point < this->ownedCount;
     }
 
-    MADVORO_INLINE_FUNCTION flat_index_t PointTetraCount(flat_index_t point) const
+    VOLT_INLINE_FUNCTION flat_index_t PointTetraCount(flat_index_t point) const
     {
         return this->pointTetraOffsets[point + 1] - this->pointTetraOffsets[point];
     }
 
-    MADVORO_INLINE_FUNCTION flat_index_t PointTetra(flat_index_t point, flat_index_t k) const
+    VOLT_INLINE_FUNCTION flat_index_t PointTetra(flat_index_t point, flat_index_t k) const
     {
         return this->pointTetras[this->pointTetraOffsets[point] + k];
     }
 };
 
-//! \brief Host storage of a flat Delaunay mesh.
+/*! \brief Storage of a flat Delaunay mesh, in VOLT vectors. View() is the read-only view of the host's elements;
+    View(stage) the view of the elements where a VOLT stage runs, for its loops. */
 struct FlatMesh
 {
-    std::vector<FlatPoint> points;
-    std::vector<FlatTetra> tetras;
-    std::vector<flat_index_t> pointTetraOffsets;
-    std::vector<flat_index_t> pointTetras;
+    VOLT::vector<FlatPoint> points;
+    VOLT::vector<FlatTetra> tetras;
+    VOLT::vector<flat_index_t> pointTetraOffsets;
+    VOLT::vector<flat_index_t> pointTetras;
     flat_index_t ownedCount = 0;
 
     FlatMeshView View() const
     {
+        return this->MakeView([](const auto &values) { return values.data(); });
+    }
+
+    template<typename Stage>
+    FlatMeshView View(Stage &stage) const
+    {
+        return this->MakeView([&stage](const auto &values) { return stage.Read(values).data(); });
+    }
+
+private:
+    template<typename Elements>
+    FlatMeshView MakeView(const Elements &elements) const
+    {
         FlatMeshView view;
-        view.points = this->points.data();
-        view.tetras = this->tetras.data();
-        view.pointTetraOffsets = this->pointTetraOffsets.data();
-        view.pointTetras = this->pointTetras.data();
+        view.points = elements(this->points);
+        view.tetras = elements(this->tetras);
+        view.pointTetraOffsets = elements(this->pointTetraOffsets);
+        view.pointTetras = elements(this->pointTetras);
         view.pointCount = this->points.size();
         view.ownedCount = this->ownedCount;
         view.tetraCount = this->tetras.size();
@@ -136,18 +152,20 @@ namespace detail
     void FillPointsAndTetras(FlatMesh &mesh, const DelaunayT &del)
     {
         mesh.ownedCount = del.Norg_;
-        mesh.points.resize(del.points_.size());
+        mesh.points.resize(del.points_.size(), VOLT::uninitialized);
+        VOLT::vector<FlatPoint> &points = mesh.points;
         for(std::size_t i = 0; i < del.points_.size(); ++i)
         {
-            mesh.points[i] = ToFlatPoint(del.points_[i]);
+            points[i] = ToFlatPoint(del.points_[i]);
         }
-        mesh.tetras.resize(del.tetras_.size());
+        mesh.tetras.resize(del.tetras_.size(), VOLT::uninitialized);
+        VOLT::vector<FlatTetra> &tetras = mesh.tetras;
         for(std::size_t t = 0; t < del.tetras_.size(); ++t)
         {
             for(int k = 0; k < 4; ++k)
             {
-                mesh.tetras[t].points[k] = del.tetras_[t].points[k];
-                mesh.tetras[t].neighbors[k] = del.tetras_[t].neighbors[k];
+                tetras[t].points[k] = del.tetras_[t].points[k];
+                tetras[t].neighbors[k] = del.tetras_[t].neighbors[k];
             }
         }
         // Free slots keep stale indices until Voronoi3D::SetPointTetras clears them;
@@ -156,8 +174,8 @@ namespace detail
         {
             for(int k = 0; k < 4; ++k)
             {
-                mesh.tetras[t].points[k] = FLAT_INVALID_INDEX;
-                mesh.tetras[t].neighbors[k] = FLAT_INVALID_INDEX;
+                tetras[t].points[k] = FLAT_INVALID_INDEX;
+                tetras[t].neighbors[k] = FLAT_INVALID_INDEX;
             }
         }
     }
@@ -174,8 +192,10 @@ FlatMesh MakeFlatMesh(const DelaunayT &del)
     detail::FillPointsAndTetras(mesh, del);
     const flat_index_t ownedCount = mesh.ownedCount;
 
+    const VOLT::vector<FlatTetra> &tetras = mesh.tetras;
     mesh.pointTetraOffsets.assign(ownedCount + 1, 0);
-    for(const FlatTetra &tetra : mesh.tetras)
+    VOLT::vector<flat_index_t> &offsets = mesh.pointTetraOffsets;
+    for(const FlatTetra &tetra : tetras)
     {
         if(tetra.points[0] == FLAT_INVALID_INDEX)
         {
@@ -185,20 +205,21 @@ FlatMesh MakeFlatMesh(const DelaunayT &del)
         {
             if(tetra.points[k] < ownedCount)
             {
-                ++mesh.pointTetraOffsets[tetra.points[k] + 1];
+                ++offsets[tetra.points[k] + 1];
             }
         }
     }
     for(flat_index_t p = 0; p < ownedCount; ++p)
     {
-        mesh.pointTetraOffsets[p + 1] += mesh.pointTetraOffsets[p];
+        offsets[p + 1] += offsets[p];
     }
 
-    mesh.pointTetras.resize(mesh.pointTetraOffsets[ownedCount]);
-    std::vector<flat_index_t> next(mesh.pointTetraOffsets.begin(), mesh.pointTetraOffsets.end() - 1);
-    for(flat_index_t t = 0; t < mesh.tetras.size(); ++t)
+    mesh.pointTetras.resize(offsets[ownedCount], VOLT::uninitialized);
+    VOLT::vector<flat_index_t> &pointTetras = mesh.pointTetras;
+    std::vector<flat_index_t> next(offsets.begin(), offsets.end() - 1);
+    for(flat_index_t t = 0; t < tetras.size(); ++t)
     {
-        const FlatTetra &tetra = mesh.tetras[t];
+        const FlatTetra &tetra = tetras[t];
         if(tetra.points[0] == FLAT_INVALID_INDEX)
         {
             continue;
@@ -207,7 +228,7 @@ FlatMesh MakeFlatMesh(const DelaunayT &del)
         {
             if(tetra.points[k] < ownedCount)
             {
-                mesh.pointTetras[next[tetra.points[k]]++] = t;
+                pointTetras[next[tetra.points[k]]++] = t;
             }
         }
     }
@@ -226,14 +247,16 @@ FlatMesh MakeFlatMesh(const DelaunayT &del, const std::vector<TetraListT> &point
     const flat_index_t ownedCount = mesh.ownedCount;
 
     mesh.pointTetraOffsets.assign(ownedCount + 1, 0);
+    VOLT::vector<flat_index_t> &offsets = mesh.pointTetraOffsets;
     for(flat_index_t p = 0; p < ownedCount; ++p)
     {
-        mesh.pointTetraOffsets[p + 1] = mesh.pointTetraOffsets[p] + pointTetras[p].size();
+        offsets[p + 1] = offsets[p] + pointTetras[p].size();
     }
-    mesh.pointTetras.reserve(mesh.pointTetraOffsets[ownedCount]);
+    mesh.pointTetras.resize(offsets[ownedCount], VOLT::uninitialized);
+    VOLT::vector<flat_index_t> &lists = mesh.pointTetras;
     for(flat_index_t p = 0; p < ownedCount; ++p)
     {
-        mesh.pointTetras.insert(mesh.pointTetras.end(), pointTetras[p].begin(), pointTetras[p].end());
+        std::copy(pointTetras[p].begin(), pointTetras[p].end(), lists.begin() + offsets[p]);
     }
     return mesh;
 }

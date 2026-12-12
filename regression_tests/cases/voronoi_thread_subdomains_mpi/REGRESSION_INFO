@@ -4,4 +4,5 @@ CATEGORY="code_correctness"
 CHECK_FUNCTION="check_voronoi_thread_subdomains_mpi_case"
 TIMEOUT=1800
 MPI_NP=8
+THREADS_PER_RANK=7
 SLURM_PARTITION=bigrun

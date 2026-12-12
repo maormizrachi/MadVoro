@@ -1,0 +1,5 @@
+# MadVoro face cleanup never keeps a face with fewer than three vertices; each wall ghost has one face (serial)
+TAGS="serial"
+CATEGORY="code_correctness"
+CHECK_FUNCTION="check_voronoi_face_cleanup_case"
+TIMEOUT=1800

@@ -17,7 +17,7 @@
 
 #include "../types.hpp"
 #include "../exception/MadVoroException.hpp"
-#include "../geometry/HostGeometryExecutor.hpp"
+#include "../geometry/Geometry.hpp"
 #include "../range/RangeQueryData.h"
 
 namespace MadVoro
@@ -25,25 +25,6 @@ namespace MadVoro
 
 template <typename PointT>
 class Voronoi3D;
-
-/*! \brief The tessellations of a Voronoi3D's thread subdomains, kept between builds
-    to reuse their memory. A copy is empty: the copied tessellation makes its own
-    subdomains on its next build. */
-template <typename PointT>
-struct SubdomainMeshes
-{
-    SubdomainMeshes() = default;
-
-    SubdomainMeshes(const SubdomainMeshes &) {}
-
-    SubdomainMeshes &operator=(const SubdomainMeshes &)
-    {
-        this->meshes.clear();
-        return *this;
-    }
-
-    std::vector<std::unique_ptr<Voronoi3D<PointT>>> meshes;
-};
 
 //! \brief A tessellation merged from the tessellations of thread subdomains.
 template <typename PointT>
@@ -72,6 +53,30 @@ struct SubdomainMerge
     std::vector<PointT> CM;
 };
 
+/*! \brief The tessellations of a Voronoi3D's thread subdomains, kept between builds
+    to reuse their memory. A copy is empty: the copied tessellation makes its own
+    subdomains on its next build. */
+template <typename PointT>
+struct SubdomainMeshes
+{
+    SubdomainMeshes() = default;
+
+    SubdomainMeshes(const SubdomainMeshes &) {}
+
+    SubdomainMeshes &operator=(const SubdomainMeshes &)
+    {
+        this->meshes.clear();
+        this->storage = SubdomainMerge<PointT>();
+        return *this;
+    }
+
+    std::vector<std::unique_ptr<Voronoi3D<PointT>>> meshes;
+    //! The last merge's arrays, kept with their elements for the next merge to reuse
+    //! (BuildInitialize moves them here rather than clearing them)
+    SubdomainMerge<PointT> storage;
+};
+
+
 /*! \brief Merges the tessellations of thread subdomains.
     Each subdomain is a partial build of the rank's points followed by the points other
     ranks sent (the all-points indices of these follow the rank's points): its own
@@ -82,7 +87,7 @@ struct SubdomainMerge
     point and image, after the points other ranks sent. A face between cells of two subdomains is built by both; the copy of the
     first subdomain that built it is kept, and it is listed by both cells. Each cell's
     volume and centroid are those of the subdomain that owns it.
-    The subdomains are merged in parallel (HostParallelFor), with the result of merging
+    The subdomains are merged in parallel (VOLT::HostParallelFor), with the result of merging
     them one after another: each finds its points and the faces it keeps on its own,
     prefix sums place every subdomain's faces, vertices and mirror ghosts after those of
     the subdomains before it, and each then writes its part.
@@ -104,15 +109,9 @@ SubdomainMerge<PointT> MergeSubdomains(const std::vector<const Voronoi3D<PointT>
     constexpr std::size_t BOUNDING_POINTS = 4;
     const std::size_t count = subdomains.size();
 
+    // The arrays keep their elements (and their elements' memory) from the storage: every
+    // element is overwritten below, so only a change in size constructs or destroys any
     SubdomainMerge<PointT> merged = std::move(storage);
-    merged.cellFaces.clear();
-    merged.faceNeighbors.clear();
-    merged.faceVertices.clear();
-    merged.faceArea.clear();
-    merged.faceCM.clear();
-    merged.vertices.clear();
-    merged.volume.clear();
-    merged.CM.clear();
     merged.rankPointGhosts.clear();
     merged.points.assign(points.begin(), points.end());
     if(not subdomains.empty())
@@ -153,7 +152,7 @@ SubdomainMerge<PointT> MergeSubdomains(const std::vector<const Voronoi3D<PointT>
     std::vector<std::size_t> cellSubdomain(pointsNum, INVALID);
 
     // 1. Each subdomain's points, and its faces between cells of two subdomains
-    Geometry::HostParallelFor(count, [&](std::size_t s)
+    VOLT::HostParallelFor("madvoro.build.subdomains", count, [&](std::size_t s)
     {
         const Voronoi3D<PointT> &subdomain = *subdomains[s];
         Part &part = parts[s];
@@ -220,7 +219,7 @@ SubdomainMerge<PointT> MergeSubdomains(const std::vector<const Voronoi3D<PointT>
     merged.rankPointGhosts.resize(rankGhostKeys.size());
     for(std::size_t g = 0; g < rankGhostKeys.size(); ++g)
         merged.rankPointGhosts[g] = static_cast<std::size_t>(rankGhostKeys[g] / NUM_IMAGE_CODES);
-    Geometry::HostParallelFor(count, [&](std::size_t s)
+    VOLT::HostParallelFor("madvoro.build.subdomains", count, [&](std::size_t s)
     {
         Part &part = parts[s];
         const std::vector<PointT> &subPoints = subdomains[s]->getMeshPoints();
@@ -235,7 +234,7 @@ SubdomainMerge<PointT> MergeSubdomains(const std::vector<const Voronoi3D<PointT>
 
     // 2. The faces each subdomain keeps: a face between cells of two subdomains is kept by
     //    the first subdomain (in order) that built it, as its first face of that pair
-    Geometry::HostParallelFor(count, [&](std::size_t s)
+    VOLT::HostParallelFor("madvoro.build.subdomains", count, [&](std::size_t s)
     {
         const Voronoi3D<PointT> &subdomain = *subdomains[s];
         Part &part = parts[s];
@@ -280,6 +279,9 @@ SubdomainMerge<PointT> MergeSubdomains(const std::vector<const Voronoi3D<PointT>
     }
     merged.points.resize(mirrorsBegin + mirrorOffset[count]);
     merged.CM.resize(merged.points.size());
+    // the centroids that nothing below writes: the bounding points, the points other ranks
+    // sent and the copies of the rank's points
+    std::fill(merged.CM.begin() + pointsNum, merged.CM.begin() + mirrorsBegin, PointT());
     merged.faceNeighbors.resize(faceOffset[count]);
     merged.faceVertices.resize(faceOffset[count]);
     merged.faceArea.resize(faceOffset[count]);
@@ -287,7 +289,7 @@ SubdomainMerge<PointT> MergeSubdomains(const std::vector<const Voronoi3D<PointT>
     merged.vertices.resize(vertexOffset[count]);
 
     // 4. Each subdomain writes its part
-    Geometry::HostParallelFor(count, [&](std::size_t s)
+    VOLT::HostParallelFor("madvoro.build.subdomains", count, [&](std::size_t s)
     {
         const Voronoi3D<PointT> &subdomain = *subdomains[s];
         Part &part = parts[s];
@@ -346,6 +348,7 @@ SubdomainMerge<PointT> MergeSubdomains(const std::vector<const Voronoi3D<PointT>
         {
             const std::size_t cell = part.toMerged[j];
             face_vec &cellFaces = merged.cellFaces[cell];
+            cellFaces.clear();
             for(const std::size_t &face : subdomain.GetCellFaces(j))
             {
                 cellFaces.push_back(faceToMerged[face]);

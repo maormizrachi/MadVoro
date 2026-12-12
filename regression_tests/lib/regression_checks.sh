@@ -319,10 +319,35 @@ check_voronoi_geometry_backends_case() {
         return 1
     fi
     if [[ "$pass_flag" != "1" ]]; then
-        REGRESSION_CHECK_MSG="voronoi_geometry_backends: ${backend} executor differs from the host ($(grep -E '_differences' "$metrics_file" | tr '\n' ' '))"
+        REGRESSION_CHECK_MSG="voronoi_geometry_backends: geometry on ${backend} differs from serial ($(grep -E '_differences' "$metrics_file" | tr '\n' ' '))"
         return 1
     fi
 
-    REGRESSION_CHECK_MSG="PASS (${backend} executor matches the host)"
+    REGRESSION_CHECK_MSG="PASS (geometry on ${backend} matches serial)"
+    return 0
+}
+
+check_voronoi_face_cleanup_case() {
+    local run_dir="$1"
+    local start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/voronoi_face_cleanup_metrics.txt"
+    local pass_flag
+
+    check_no_fatal_markers "$stdout_log" "$stderr_log" || return 1
+    is_nonempty_and_newer "$metrics_file" "$start_epoch" || return 1
+
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        REGRESSION_CHECK_MSG="failed to parse voronoi face cleanup metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        REGRESSION_CHECK_MSG="voronoi_face_cleanup: faces with fewer than three vertices kept ($(grep -v '^pass ' "$metrics_file" | tr '\n' ' '))"
+        return 1
+    fi
+
+    REGRESSION_CHECK_MSG="PASS (no face kept with fewer than three vertices, one face per wall ghost)"
     return 0
 }

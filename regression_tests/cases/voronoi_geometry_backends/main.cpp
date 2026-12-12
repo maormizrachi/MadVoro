@@ -1,8 +1,7 @@
-// The geometry executor MadVoro was built with (Kokkos, on a device or host threads,
-// or plain host threads) must give exactly what the host executor gives: the same
-// circumcenters, faces, cell face lists, volumes and centroids, bit for bit.
-// Each case builds a mesh, then recomputes its geometry from the same flat mesh with
-// HostGeometryExecutor and compares. Without Kokkos the two executors are the same.
+// MadVoro's geometry gives exactly the same result wherever its loops run (VOLT's feature madvoro.geometry: on the
+// host's threads, and on the device when VOLT has Kokkos): the same circumcenters, faces, cell face lists, volumes
+// and centroids, bit for bit. Each case builds a mesh with the geometry on one backend, then recomputes its geometry
+// serially from the same flat mesh and compares.
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -11,7 +10,7 @@
 #include <vector>
 
 #include "regression_tests/lib/voronoi_test_common.hpp"
-#include "geometry/HostGeometryExecutor.hpp"
+#include "geometry/Geometry.hpp"
 
 #ifdef MADVORO_WITH_MPI
 #include <mpi.h>
@@ -31,7 +30,7 @@ bool Same(const FlatPoint &a, const FlatPoint &b)
 }
 
 template<typename T, typename Equal>
-std::size_t CountDifferences(const std::vector<T> &a, const std::vector<T> &b, Equal equal)
+std::size_t CountDifferences(const VOLT::vector<T> &a, const VOLT::vector<T> &b, Equal equal)
 {
     if(a.size() != b.size())
         return 1 + (a.size() > b.size() ? a.size() - b.size() : b.size() - a.size());
@@ -42,63 +41,68 @@ std::size_t CountDifferences(const std::vector<T> &a, const std::vector<T> &b, E
 }
 
 template<typename T>
-std::size_t CountDifferences(const std::vector<T> &a, const std::vector<T> &b)
+std::size_t CountDifferences(const VOLT::vector<T> &a, const VOLT::vector<T> &b)
 {
     return CountDifferences(a, b, [](const T &x, const T &y) { return x == y; });
 }
 
-// Recomputes the grid's geometry on the host and counts every difference.
-std::size_t CompareWithHost(const VoronoiGrid &grid)
+// Recomputes the grid's geometry serially and counts every difference.
+std::size_t CompareWithSerial(const VoronoiGrid &grid)
 {
     const MadVoro::Geometry::FlatMesh &mesh = grid.GetFlatMesh();
     const FlatVoronoi &built = grid.GetFlatVoronoi();
     const MadVoro::Geometry::FlatMeshView meshView = mesh.View();
     const flat_index_t tetraCount = mesh.tetras.size();
+    VOLT::SetExecution("madvoro.geometry", VOLT::Backend::Serial);
 
-    FlatVoronoi host;
-    host.ResizeCellsAndTetras(meshView.ownedCount, tetraCount);
-    std::vector<std::uint8_t> compute(tetraCount, 0);
+    FlatVoronoi serial;
+    serial.ResizeCellsAndTetras(meshView.ownedCount, tetraCount);
+    VOLT::vector<std::uint8_t> compute(tetraCount, 0);
     for(flat_index_t t = 0; t < tetraCount; ++t)
     {
         bool owned = false;
         for(int k = 0; k < 4; ++k)
-            owned = owned || meshView.IsOwned(mesh.tetras[t].points[k]);
+            owned = owned || meshView.IsOwned(meshView.tetras[t].points[k]);
         compute[t] = owned ? 1 : 0;
     }
 
-    MadVoro::Geometry::HostGeometryExecutor executor;
-    executor.SetMesh(mesh);
-    executor.Circumcenters(compute, host);
+    MadVoro::Geometry::ComputeCircumcenters(mesh, compute, serial);
     std::size_t differences = 0;
-    for(flat_index_t t = 0; t < tetraCount; ++t)
     {
-        if(compute[t] == 0)
-            continue;
-        // Extended-precision circumcenters are the host's in both builds; take them as built.
-        if(host.tetraStatus[t] != MadVoro::Geometry::GeometryStatus::Ok)
-            host.vertices[t] = built.vertices[t];
-        differences += !Same(host.vertices[t], built.vertices[t]);
+        const VOLT::vector<std::uint8_t> &mask = compute;
+        VOLT::vector<FlatPoint> &vertices = serial.vertices;
+        const VOLT::vector<MadVoro::Geometry::GeometryStatus> &status = serial.tetraStatus;
+        const VOLT::vector<FlatPoint> &builtVertices = built.vertices;
+        for(flat_index_t t = 0; t < tetraCount; ++t)
+        {
+            if(mask[t] == 0)
+                continue;
+            // Extended-precision circumcenters are the host's in both; take them as built.
+            if(status[t] != MadVoro::Geometry::GeometryStatus::Ok)
+                vertices[t] = builtVertices[t];
+            differences += !Same(vertices[t], builtVertices[t]);
+        }
     }
-    host.vertices = built.vertices;
-    executor.SetVertices(host);
+    serial.vertices = built.vertices;
 
-    std::vector<std::uint8_t> looseAreaCut(meshView.pointCount);
+    VOLT::vector<std::uint8_t> looseAreaCut(meshView.pointCount);
     for(flat_index_t p = 0; p < meshView.pointCount; ++p)
         looseAreaCut[p] = (grid.IsPointOutsideBox(p) && !grid.IsPeriodicImage(p)) ? 1 : 0;
-    const MadVoro::Geometry::FaceBuildReport report = executor.BuildFaces(built.cellOrder, looseAreaCut, host);
+    const MadVoro::Geometry::FaceBuildReport report = MadVoro::Geometry::ComputeFaces(mesh, built.cellOrder, looseAreaCut, serial);
     differences += (report.result.error != MadVoro::Geometry::FaceBuildError::None);
-    executor.CellMoments(host);
+    MadVoro::Geometry::ComputeCellMoments(mesh, serial);
 
-    differences += CountDifferences(host.faceNeighbor0, built.faceNeighbor0);
-    differences += CountDifferences(host.faceNeighbor1, built.faceNeighbor1);
-    differences += CountDifferences(host.faceVertexOffsets, built.faceVertexOffsets);
-    differences += CountDifferences(host.faceVertices, built.faceVertices);
-    differences += CountDifferences(host.faceArea, built.faceArea);
-    differences += CountDifferences(host.faceCM, built.faceCM, Same);
-    differences += CountDifferences(host.cellFaceOffsets, built.cellFaceOffsets);
-    differences += CountDifferences(host.cellFaces, built.cellFaces);
-    differences += CountDifferences(host.cellVolume, built.cellVolume);
-    differences += CountDifferences(host.cellCM, built.cellCM, Same);
+    const FlatVoronoi &recomputed = serial;
+    differences += CountDifferences(recomputed.faceNeighbor0, built.faceNeighbor0);
+    differences += CountDifferences(recomputed.faceNeighbor1, built.faceNeighbor1);
+    differences += CountDifferences(recomputed.faceVertexOffsets, built.faceVertexOffsets);
+    differences += CountDifferences(recomputed.faceVertices, built.faceVertices);
+    differences += CountDifferences(recomputed.faceArea, built.faceArea);
+    differences += CountDifferences(recomputed.faceCM, built.faceCM, Same);
+    differences += CountDifferences(recomputed.cellFaceOffsets, built.cellFaceOffsets);
+    differences += CountDifferences(recomputed.cellFaces, built.cellFaces);
+    differences += CountDifferences(recomputed.cellVolume, built.cellVolume);
+    differences += CountDifferences(recomputed.cellCM, built.cellCM, Same);
     return differences;
 }
 
@@ -151,11 +155,12 @@ int main()
     MPI_Comm_size(MPI_COMM_WORLD, &worldSize);
 #endif
     const std::size_t numPoints = (worldSize > 1) ? 60000 : 20000;
-#ifdef MADVORO_WITH_GPU
-    const std::string backend = "kokkos";
-#else
-    const std::string backend = "host";
-#endif
+    std::vector<VOLT::Backend> backends{VOLT::Backend::OpenMP};
+    if(VOLT::HasKokkos())
+        backends.push_back(VOLT::Backend::Device);
+    std::string backend;
+    for(VOLT::Backend tested : backends)
+        backend += std::string(backend.empty() ? "" : ",") + VOLT::BackendName(tested);
 
     std::ofstream metrics;
     if(rank == 0)
@@ -164,18 +169,22 @@ int main()
         metrics << "mode " << (worldSize > 1 ? "mpi" : "serial") << "\nbackend " << backend << "\n";
     }
     bool pass = true;
-    for(const std::string kind : {"uniform", "lattice", "periodic"})
+    for(VOLT::Backend tested : backends)
     {
-        VoronoiGrid grid(Vector3D(0, 0, 0), Vector3D(1, 1, 1));
-        if(kind == "periodic")
-            grid.SetPeriodicBoundaries(true, true, true);
-        MadVoro::regression_tests::BuildVoronoiMesh(grid, MakePoints(kind, numPoints, rank));
-        const std::size_t differences = GlobalSum(CompareWithHost(grid));
-        pass = pass && (differences == 0);
-        if(rank == 0)
+        for(const std::string kind : {"uniform", "lattice", "periodic"})
         {
-            std::cout << kind << ": backend=" << backend << " differences=" << differences << std::endl;
-            metrics << kind << "_differences " << differences << "\n";
+            VOLT::SetExecution("madvoro.geometry", tested, 4);
+            VoronoiGrid grid(Vector3D(0, 0, 0), Vector3D(1, 1, 1));
+            if(kind == "periodic")
+                grid.SetPeriodicBoundaries(true, true, true);
+            MadVoro::regression_tests::BuildVoronoiMesh(grid, MakePoints(kind, numPoints, rank));
+            const std::size_t differences = GlobalSum(CompareWithSerial(grid));
+            pass = pass && (differences == 0);
+            if(rank == 0)
+            {
+                std::cout << kind << ": backend=" << VOLT::BackendName(tested) << " differences=" << differences << std::endl;
+                metrics << kind << "_" << VOLT::BackendName(tested) << "_differences " << differences << "\n";
+            }
         }
     }
 

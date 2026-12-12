@@ -3,7 +3,7 @@
 
 #include "../FlatMesh.hpp"
 #include "../FlatVoronoi.hpp"
-#include "../../portability/Math.hpp"
+#include "VOLT/Math.hpp"
 #include "TetraVolume.hpp"
 
 namespace MadVoro
@@ -17,9 +17,9 @@ namespace detail
     constexpr double CELL_WIDTH_PI = 3.14159265358979323846;
 
     // Adds the tetrahedron's volume, and its centroid weighted by that volume.
-    MADVORO_HOST_DEVICE_TEMPLATE
+    VOLT_HOST_DEVICE_TEMPLATE
     template<typename VolumeFn>
-    MADVORO_INLINE_FUNCTION GeometryStatus AddTetraMoments(const FlatPoint &p0, const FlatPoint &p1, const FlatPoint &p2,
+    VOLT_INLINE_FUNCTION GeometryStatus AddTetraMoments(const FlatPoint &p0, const FlatPoint &p1, const FlatPoint &p2,
                                                            const FlatPoint &p3, const VolumeFn &tetraVolume,
                                                            double &volume, FlatPoint &weightedCM)
     {
@@ -38,9 +38,9 @@ namespace detail
     }
 
     // Sums the moments of the cone from `apex` over every face of the cell.
-    MADVORO_HOST_DEVICE_TEMPLATE
+    VOLT_HOST_DEVICE_TEMPLATE
     template<typename VolumeFn>
-    MADVORO_INLINE_FUNCTION GeometryStatus ConeMoments(flat_index_t cell, const FlatPoint &apex,
+    VOLT_INLINE_FUNCTION GeometryStatus ConeMoments(flat_index_t cell, const FlatPoint &apex,
                                                        const ConstFlatVoronoiView &voronoi, const VolumeFn &tetraVolume,
                                                        double &volume, FlatPoint &weightedCM)
     {
@@ -72,9 +72,9 @@ namespace detail
     \param tetraVolume Callable (p0, p1, p2, p3, double &volume) -> GeometryStatus;
            TetraVolume in kernels, an exact orient3d on the host.
     \return NeedsHost when tetraVolume could not certify a volume. */
-MADVORO_HOST_DEVICE_TEMPLATE
+VOLT_HOST_DEVICE_TEMPLATE
 template<typename VolumeFn>
-MADVORO_INLINE_FUNCTION GeometryStatus CellMoments(flat_index_t cell, const FlatPoint &generator,
+VOLT_INLINE_FUNCTION GeometryStatus CellMoments(flat_index_t cell, const FlatPoint &generator,
                                                    const ConstFlatVoronoiView &voronoi, const VolumeFn &tetraVolume,
                                                    double &volume, FlatPoint &cm)
 {
@@ -84,9 +84,9 @@ MADVORO_INLINE_FUNCTION GeometryStatus CellMoments(flat_index_t cell, const Flat
     const double inverse = 1.0 / volume;
     cm = FlatPoint{weightedCM.x * inverse, weightedCM.y * inverse, weightedCM.z * inverse};
 
-    const double width = Portable::Pow(3 * volume * 0.25 / detail::CELL_WIDTH_PI, 0.3333333333);
+    const double width = VOLT::Pow(3 * volume * 0.25 / detail::CELL_WIDTH_PI, 0.3333333333);
     const FlatPoint offset = cm - generator;
-    if(Portable::Sqrt(offset.x * offset.x + offset.y * offset.y + offset.z * offset.z) > 0.4 * width)
+    if(VOLT::Sqrt(offset.x * offset.x + offset.y * offset.y + offset.z * offset.z) > 0.4 * width)
     {
         const FlatPoint apex = cm;
         if(detail::ConeMoments(cell, apex, voronoi, tetraVolume, volume, weightedCM) != GeometryStatus::Ok)
@@ -100,7 +100,7 @@ MADVORO_INLINE_FUNCTION GeometryStatus CellMoments(flat_index_t cell, const Flat
 //! \brief TetraVolume as a callable, for CellMoments.
 struct CertifiedTetraVolume
 {
-    MADVORO_INLINE_FUNCTION GeometryStatus operator()(const FlatPoint &p0, const FlatPoint &p1, const FlatPoint &p2,
+    VOLT_INLINE_FUNCTION GeometryStatus operator()(const FlatPoint &p0, const FlatPoint &p1, const FlatPoint &p2,
                                                       const FlatPoint &p3, double &volume) const
     {
         return TetraVolume(p0, p1, p2, p3, volume);

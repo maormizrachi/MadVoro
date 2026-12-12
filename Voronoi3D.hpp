@@ -19,6 +19,7 @@
 #include <vector>
 #include <string>
 #include <memory>
+#include <functional>
 #include <set>
 #include <map>
 #include <array>
@@ -47,7 +48,7 @@
 #include "elementary/Face3D.hpp"
 #include "delaunay/Delaunay3D.hpp"
 #include "geometry/Intersections.hpp"
-#include "geometry/GeometryExecutor.hpp"
+#include "geometry/Geometry.hpp"
 #include "geometry/kernels/Circumcenter.hpp"
 #include "geometry/kernels/MirrorCM.hpp"
 #include "utils/Predicates3D.hpp"
@@ -227,6 +228,39 @@ inline void ExpandPeriodicQueries(const std::vector<QueryDataType> &baseQueries,
 typedef std::array<std::size_t, 4> b_array_4;
 typedef std::array<std::size_t, 3> b_array_3;
 
+namespace voronoi_detail
+{
+  //! \brief The loops of the points' order and search trees, on the host threads
+  inline constexpr auto PointsParallelFor = [](size_t n, const auto &task) { VOLT::HostParallelFor("madvoro.build.points", n, task); };
+  //! \brief The loops of the ghost rounds' searches: other ranks' points added to their tree, other ranks' searches answered
+  inline constexpr auto GhostsParallelFor = [](size_t n, const auto &task) { VOLT::HostParallelFor("madvoro.build.ghosts", n, task); };
+
+  #ifdef MADVORO_WITH_MPI
+    //! \brief Other ranks' searches answered on the host threads too (each rank's on one), if MPI allows threads while
+    //! the rank's own thread calls it
+    template<typename BigAgent, typename SmallAgent>
+    void AnswerSearchesOnThreads(const MPI_Comm &comm, BigAgent &bigRangeAgent, SmallAgent &smallRangeAgent)
+    {
+      int threadLevel;
+      MPI_Query_thread(&threadLevel);
+      if(threadLevel >= MPI_THREAD_FUNNELED)
+      {
+        bigRangeAgent.setParallelFor(GhostsParallelFor);
+        smallRangeAgent.setParallelFor(GhostsParallelFor);
+        return;
+      }
+      int rank;
+      MPI_Comm_rank(comm, &rank);
+      if(static bool warned = false; rank == 0 and not warned)
+      {
+        warned = true;
+        std::cout << "MadVoro: MPI was initialized without threads (MPI_Init_thread with MPI_THREAD_FUNNELED or above), "
+                     "so other ranks' searches are answered on one thread" << std::endl;
+      }
+    }
+  #endif // MADVORO_WITH_MPI
+} // namespace voronoi_detail
+
 //! \brief A three dimensional voronoi tessellation
 template <typename PointT>
 class Voronoi3D
@@ -324,6 +358,10 @@ private:
   void UpdateRangeFinder(void);
 
   void UpdatePointsTree(const std::vector<PointT> &activePoints);
+
+  //! \brief An octree of the points pointOf(i), i in `indices` in that order (each kept with its i), built on the host threads
+  template<typename PointOf>
+  std::shared_ptr<OctTree<IVec>> BuildPointsTree(const std::vector<size_t> &indices, const PointOf &pointOf) const;
   
   #ifdef MADVORO_WITH_MPI
     std::vector<PointT> PrepareToBuildParallel(const std::vector<PointT> &allPoints, const std::vector<double> &allWeights, const std::vector<size_t> &indicesToBuild, bool suppressRebalancing, bool suppressExchange);
@@ -359,28 +397,6 @@ private:
   // Flat copies of the Delaunay and of the tessellation, from BuildVoronoi to UpdateCMs
   Geometry::FlatMesh flatMesh_;
   Geometry::FlatVoronoi flatVoronoi_;
-  // Runs the geometry kernels (with Kokkos when MadVoro is built with it, on host threads otherwise)
-  Geometry::GeometryExecutor geometryExecutor_;
-  #if defined(MADVORO_WITH_GPU) && !defined(MADVORO_GEOMETRY_ON_HOST)
-    // A thread subdomain runs its geometry on its own host thread (see WithGeometryExecutor)
-    Geometry::HostGeometryExecutor hostGeometryExecutor_;
-  #endif // MADVORO_WITH_GPU && !MADVORO_GEOMETRY_ON_HOST
-
-  /*! \brief Calls f with the executor of this mesh's geometry. A thread subdomain is built
-      inside one host thread of BuildFromThreadSubdomains, so it always uses the host
-      executor there, whichever executor the build has; every other mesh uses
-      geometryExecutor_. So thread subdomains are built the same way with or without a
-      device. */
-  template <typename F>
-  decltype(auto) WithGeometryExecutor(F &&f)
-  {
-    #if defined(MADVORO_WITH_GPU) && !defined(MADVORO_GEOMETRY_ON_HOST)
-      if(this->IsThreadSubdomain())
-        return f(this->hostGeometryExecutor_);
-    #endif // MADVORO_WITH_GPU && !MADVORO_GEOMETRY_ON_HOST
-    return f(this->geometryExecutor_);
-  }
-  
   #ifdef MADVORO_WITH_MPI
   vector<int> sentprocs_;
   vector<vector<std::size_t>> sentpoints_; // if rank `i` is inside index `j` in `sentprocs_`, then the points in sentpoints_[j] are the points I sent to rank `i` in the initial points exchange in build
@@ -558,7 +574,13 @@ public:
 
   void PreparePoints(const std::vector<PointT> &points, const std::vector<size_t> &mask);
 
-  inline void SetPointsManager(std::shared_ptr<PointsManager<PointT, VoronoiPayload<PointT>>> pointsManager){this->pointsManager = pointsManager;};
+  //! \brief Its exchanges' per-point work (the points' owners) runs on the host's threads, as the build's loops do
+  inline void SetPointsManager(std::shared_ptr<PointsManager<PointT, VoronoiPayload<PointT>>> pointsManager)
+  {
+    if(pointsManager != nullptr)
+      pointsManager->setParallelFor([](size_t n, const std::function<void(size_t)> &task) { VOLT::HostParallelFor("madvoro.build.points", n, task); });
+    this->pointsManager = pointsManager;
+  }
 
   inline std::shared_ptr<PointsManager<PointT, VoronoiPayload<PointT>>> GetPointsManager() const{return this->pointsManager;};
 
@@ -1221,7 +1243,7 @@ Voronoi3D<PointT>::Voronoi3D(PointT const &ll, PointT const &ur) : ll_(ll), ur_(
     this->box_faces_ = BuildBox(this->ll_, this->ur_);
     #ifdef MADVORO_WITH_MPI
         // initialize points manager
-        this->pointsManager = std::shared_ptr<HilbertPointsManager<PointT, VoronoiPayload<PointT>>>(new HilbertPointsManager<PointT, VoronoiPayload<PointT>>(this->ll_, this->ur_));
+        this->SetPointsManager(std::make_shared<HilbertPointsManager<PointT, VoronoiPayload<PointT>>>(this->ll_, this->ur_));
     #endif // MADVORO_WITH_MPI
 }
 
@@ -1339,10 +1361,27 @@ void Voronoi3D<PointT>::BuildInitialize(size_t num_points)
     PointTetras_.clear();
     R_.clear();
     if(num_points > 0) R_.reserve(num_points * 11);
-    tetra_centers_.clear();
-    if(num_points > 0) tetra_centers_.reserve(num_points * 11);
-    // Voronoi Data
     del_.Clean();
+    if(this->UsesThreadSubdomains())
+    {
+        // The merge of the subdomains overwrites every element of these: keep them (and the
+        // memory of their face and vertex lists) for it instead of destroying them
+        SubdomainMerge<PointT> &storage = this->threadSubdomains_.storage;
+        storage.cellFaces = std::move(FacesInCell_);
+        storage.faceNeighbors = std::move(FaceNeighbors_);
+        storage.faceVertices = std::move(PointsInFace_);
+        storage.faceArea = std::move(area_);
+        storage.faceCM = std::move(Face_CM_);
+        storage.vertices = std::move(tetra_centers_);
+        storage.volume = std::move(volume_);
+        storage.CM = std::move(CM_);
+    }
+    else if(num_points > 0)
+    {
+        tetra_centers_.reserve(num_points * 11);
+    }
+    tetra_centers_.clear();
+    // Voronoi Data
     FacesInCell_.clear();
     PointsInFace_.clear();
     FaceNeighbors_.clear();
@@ -1358,6 +1397,24 @@ void Voronoi3D<PointT>::BuildInitialize(size_t num_points)
         duplicated_points_.clear();
         Nghost_.clear();
     #endif // MADVORO_WITH_MPI
+}
+
+template <typename PointT>
+template <typename PointOf>
+std::shared_ptr<OctTree<typename Voronoi3D<PointT>::IVec>> Voronoi3D<PointT>::BuildPointsTree(const std::vector<size_t> &indices, const PointOf &pointOf) const
+{
+    // A tree does not depend on the order of insertion; along a Hilbert curve, consecutive points go to the same part
+    std::vector<IVec> values(indices.size());
+    voronoi_detail::PointsParallelFor(indices.size(), [&](size_t k)
+    {
+        const PointT &point = pointOf(indices[k]);
+        values[k] = IVec(point.x, point.y, point.z, indices[k]);
+    });
+    const PointT width = this->ur_ - this->ll_;
+    const std::shared_ptr<OctTree<IVec>> tree = std::make_shared<OctTree<IVec>>(IVec(this->ll_ - width * 0.00001, std::numeric_limits<size_t>::max()),
+                                                                              IVec(this->ur_ + width * 0.00001, std::numeric_limits<size_t>::max()));
+    tree->insertParallel(values, voronoi_detail::PointsParallelFor);
+    return tree;
 }
 
 #ifdef MADVORO_WITH_MPI
@@ -1840,11 +1897,14 @@ std::vector<PointT> Voronoi3D<PointT>::PrepareToBuildParallel(const std::vector<
 
     // this loop determines the points list, and the matching indices of each point (in the points list) to the long points list
     size_t allPointsSize = this->allMyPoints.size();
+    // (the keys come in increasing order: appended, not searched for)
+    this->indicesInAllMyPoints.reserve(allPointsSize);
+    new_points.reserve(allPointsSize);
     for(size_t pointIdx = 0; pointIdx < allPointsSize; pointIdx++)
     {
         if(exchangeResult.participatingIndices.at(pointIdx))
         {
-            this->indicesInAllMyPoints[new_points.size()] = pointIdx;
+            this->indicesInAllMyPoints.emplace_hint(this->indicesInAllMyPoints.end(), new_points.size(), pointIdx);
             new_points.push_back(this->allMyPoints[pointIdx]);
         }
     }
@@ -1920,16 +1980,10 @@ template <typename PointT>
 void Voronoi3D<PointT>::UpdatePointsTree(const std::vector<PointT> &activePoints)
 {    
     auto start = std::chrono::high_resolution_clock::now();
-    
-    PointT width = this->ur_ - this->ll_;
-    this->allMyPointsTree = std::make_shared<OctTree<IVec>>(IVec(this->ll_ - width * 0.00001, std::numeric_limits<size_t>::max()),
-                                                                    IVec(this->ur_ + width * 0.00001, std::numeric_limits<size_t>::max()));
-    size_t allPointsNum = this->allMyPoints.size();
-    for(size_t pointIdx = 0; pointIdx < allPointsNum; pointIdx++)
-    {
-        const PointT &point = this->allMyPoints[pointIdx];
-        this->allMyPointsTree->insert(IVec(point.x, point.y, point.z, pointIdx));
-    }
+
+    std::vector<size_t> indices(this->allMyPoints.size());
+    std::iota(indices.begin(), indices.end(), 0);
+    this->allMyPointsTree = this->BuildPointsTree(indices, [this](size_t i) -> const PointT & { return this->allMyPoints[i]; });
 
     if(this->allMyPoints.size() == activePoints.size())
     {
@@ -1938,13 +1992,8 @@ void Voronoi3D<PointT>::UpdatePointsTree(const std::vector<PointT> &activePoints
     }
     else
     {
-        this->myPointsTree = std::make_shared<OctTree<IVec>>(IVec(this->ll_ - width * 0.00001, std::numeric_limits<size_t>::max()),
-                                                                        IVec(this->ur_ + width * 0.00001, std::numeric_limits<size_t>::max()));
-        for(size_t pointIdx = 0; pointIdx < this->Norg_; pointIdx++)
-        {
-            const PointT &point = this->allMyPoints[this->indicesInAllMyPoints[pointIdx]];
-            this->myPointsTree->insert(IVec(point.x, point.y, point.z, pointIdx));
-        }
+        indices.resize(this->Norg_);
+        this->myPointsTree = this->BuildPointsTree(indices, [this](size_t i) -> const PointT & { return this->allMyPoints[this->indicesInAllMyPoints[i]]; });
     }
     auto end = std::chrono::high_resolution_clock::now();
 
@@ -1997,8 +2046,16 @@ std::vector<PointT> Voronoi3D<PointT>::BuildPartiallyParallel(const std::vector<
     MPI_Allreduce(MPI_IN_PLACE, &useSubdomains, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
     if(useSubdomains == 1)
     {
+        const auto subdomainStart = std::chrono::high_resolution_clock::now(); // TEMPORARY profiling
         this->BuildFromThreadSubdomains(size > 1);
+        const auto subdomainEnd = std::chrono::high_resolution_clock::now();
         this->ExchangeGhostVolumes();
+        if(rank == 0)
+        {
+            std::cout << "PROFILE BuildFromThreadSubdomains " << std::chrono::duration<double>(subdomainEnd - subdomainStart).count()
+                      << " s, ExchangeGhostVolumes " << std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - subdomainEnd).count()
+                      << " s" << std::endl;
+        }
         return activePoints;
     }
     {
@@ -2029,7 +2086,7 @@ std::vector<PointT> Voronoi3D<PointT>::BuildPartiallyParallel(const std::vector<
         bounding_box.second.z = std::max(bounding_box.second.z, point.z);
     }
 
-    order = HilbertOrder3D(activePoints);
+    order = HilbertOrder3D(activePoints, voronoi_detail::PointsParallelFor, static_cast<unsigned>(VOLT::Threads("madvoro.build.points")));
     this->del_.Build(activePoints, bounding_box.second, bounding_box.first, order);
 
     // updates the radiuses array of the tetrahedra, as well as the lists for each point what tetras it belongs to
@@ -3020,12 +3077,16 @@ void Voronoi3D<PointT>::UpdateCMs(void)
         throw eo;
     }
     if(Norg_ > 0)
-        this->WithGeometryExecutor([this](auto &executor) { executor.CellMoments(this->flatVoronoi_); });
-    Geometry::HostParallelFor(Norg_, [this](std::size_t c)
+        Geometry::ComputeCellMoments(flatMesh_, flatVoronoi_);
     {
-        volume_[c] = flatVoronoi_.cellVolume[c];
-        CM_[c] = PointT(flatVoronoi_.cellCM[c].x, flatVoronoi_.cellCM[c].y, flatVoronoi_.cellCM[c].z);
-    });
+        const VOLT::vector<double> &cellVolume = flatVoronoi_.cellVolume;
+        const VOLT::vector<Geometry::FlatPoint> &cellCM = flatVoronoi_.cellCM;
+        VOLT::HostParallelFor("madvoro.build.cells", Norg_, [&](std::size_t c)
+        {
+            volume_[c] = cellVolume[c];
+            CM_[c] = PointT(cellCM[c].x, cellCM[c].y, cellCM[c].z);
+        });
+    }
     #ifdef MADVORO_GEOMETRY_TIMING
     {
         int timingRank = 0;
@@ -3608,6 +3669,10 @@ template <typename PointT>
     const MPI_Comm &agentComm = serialMode ? MPI_COMM_SELF : comm;
     BigRangeAgent<PointT> bigRangeAgent(this->rangeFinder.get(), envAgent, pointsContainer, agentComm);
     SmallRangeAgent<PointT> smallRangeAgent(this->rangeFinder.get(), envAgent, pointsContainer, agentComm);
+    if(!serialMode)
+    {
+        voronoi_detail::AnswerSearchesOnThreads(comm, bigRangeAgent, smallRangeAgent);
+    }
 #else // MADVORO_WITH_MPI
     BigRangeAgent<PointT> bigRangeAgent(this->rangeFinder.get());
     SmallRangeAgent<PointT> smallRangeAgent(this->rangeFinder.get());
@@ -3987,12 +4052,16 @@ void Voronoi3D<PointT>::BuildNoBox(vector<PointT> const &points, vector<vector<P
         throw eo;
     }
     if(Norg_ > 0)
-        this->WithGeometryExecutor([this](auto &executor) { executor.CellMoments(this->flatVoronoi_); });
-    Geometry::HostParallelFor(Norg_, [this](std::size_t c)
+        Geometry::ComputeCellMoments(flatMesh_, flatVoronoi_);
     {
-        volume_[c] = flatVoronoi_.cellVolume[c];
-        CM_[c] = PointT(flatVoronoi_.cellCM[c].x, flatVoronoi_.cellCM[c].y, flatVoronoi_.cellCM[c].z);
-    });
+        const VOLT::vector<double> &cellVolume = flatVoronoi_.cellVolume;
+        const VOLT::vector<Geometry::FlatPoint> &cellCM = flatVoronoi_.cellCM;
+        VOLT::HostParallelFor("madvoro.build.cells", Norg_, [&](std::size_t c)
+        {
+            volume_[c] = cellVolume[c];
+            CM_[c] = PointT(cellCM[c].x, cellCM[c].y, cellCM[c].z);
+        });
+    }
     CM_.resize(del_.points_.size());
     ContainerOps::conditional_shrink(CM_);
     for (std::size_t i = 0; i < FaceNeighbors_.size(); ++i)
@@ -4535,14 +4604,13 @@ void Voronoi3D<PointT>::EndSubdomain(void)
  * `knownGhosts` are points of other ranks the rank already has, which the subdomains
  * search from the first round, after the rank's points and the four bounding points
  * (MockMesh knows every ghost the rank needs, and searches no other rank).
- * The subdomains' work runs in parallel, with Kokkos on host threads (one subdomain
- * after another without Kokkos), and touches only the subdomain's own Voronoi3D and
- * what the rank shares with it read-only; only the rank's own thread talks to other
- * ranks, between the parallel parts. Kokkos cannot launch a parallel loop from inside
- * one, so a subdomain built in parallel runs its own geometry serially (in a
- * SerialGeometryScope), on the host also when the build's geometry kernels run on a
- * device (see WithGeometryExecutor): the subdomains are built the same way on one host
- * thread, on many, and next to a device.
+ * The subdomains' work runs in parallel on the host's threads (a VOLT::HostParallelFor of
+ * "madvoro.build.subdomains"), and touches only the subdomain's own Voronoi3D and what the rank
+ * shares with it read-only; only the rank's own thread talks to other ranks, between
+ * the parallel parts. A loop started inside a parallel loop runs serially on its
+ * thread (VOLT), so a subdomain built in parallel runs its own geometry serially on
+ * its thread, whatever the geometry's feature is configured to: the subdomains are
+ * built the same way on one host thread, on many, and next to a device.
  * Octree nodes come from one pool without a lock, so the subdomains neither build nor
  * destroy trees: the rank builds them and releases the last build's here.
 */
@@ -4553,48 +4621,55 @@ void Voronoi3D<PointT>::BuildFromThreadSubdomains([[maybe_unused]] bool otherRan
     const size_t rankPointsNum = this->allMyPoints.size(); // the rank's points (a partial build does not build all)
     const size_t count = std::min({this->threadSubdomainCount_, pointsNum, SubdomainGrid<PointT>::MAX_SUBDOMAINS});
     const auto searchStart = std::chrono::high_resolution_clock::now();
+    // Wall time of each phase of the build, printed on rank 0 at the end
+    std::vector<std::pair<const char *, double>> phaseTimes;
+    auto phaseStart = searchStart;
+    const auto endPhase = [&phaseTimes, &phaseStart](const char *name)
+    {
+        const auto now = std::chrono::high_resolution_clock::now();
+        phaseTimes.emplace_back(name, std::chrono::duration<double>(now - phaseStart).count());
+        phaseStart = now;
+    };
+
+    // The last build's trees, released on the host threads (the shared objects stay, empty,
+    // until the trees below replace them)
+    const auto &treeParallelFor = voronoi_detail::PointsParallelFor;
+    if(this->myPointsTree != nullptr and this->myPointsTree != this->allMyPointsTree)
+    {
+        this->myPointsTree->clearParallel(treeParallelFor);
+    }
+    if(this->allMyPointsTree != nullptr)
+    {
+        this->allMyPointsTree->clearParallel(treeParallelFor);
+    }
+    endPhase("release last trees");
 
     // The built points, in the order of the build
     std::vector<size_t> builtIndex(pointsNum);
     bool builtInOrder = (pointsNum == rankPointsNum);
     for(size_t k = 0; k < pointsNum; ++k)
     {
-        builtIndex[k] = this->indicesInAllMyPoints.at(k);
+        // the built points are the map's first keys, 0 to pointsNum - 1
+        const auto entry = this->indicesInAllMyPoints.nth(k);
+        builtIndex[k] = (entry->first == k) ? entry->second : this->indicesInAllMyPoints.at(k);
         builtInOrder = builtInOrder and (builtIndex[k] == k);
     }
     const std::vector<PointT> builtPoints = builtInOrder ? std::vector<PointT>() : MadVoro::ContainerOps::VectorValues(this->allMyPoints, builtIndex);
 
     // Subdomain s is the range [s * pointsNum / count, (s + 1) * pointsNum / count) of the
     // Hilbert order of the built points
-    const std::vector<size_t> order = HilbertOrder3D(this->allMyPoints);
-    const std::vector<size_t> builtOrder = builtInOrder ? order : HilbertOrder3D(builtPoints);
+    // (on as many threads as subdomains)
+    const std::vector<size_t> order = HilbertOrder3D(this->allMyPoints, treeParallelFor, static_cast<unsigned>(count));
+    const std::vector<size_t> builtOrder = builtInOrder ? order : HilbertOrder3D(builtPoints, treeParallelFor, static_cast<unsigned>(count));
+    endPhase("hilbert order");
 
     // One tree of the rank's points, and one of the built points (the same tree when the
-    // rank builds all its points in their order). A tree does not depend on the order of
-    // insertion; inserting along the Hilbert curve keeps consecutive insertions in the same
-    // part of the tree.
+    // rank builds all its points in their order), each inserted along its Hilbert order
     const PointT width = this->ur_ - this->ll_;
-    this->allMyPointsTree = std::make_shared<OctTree<IVec>>(IVec(this->ll_ - width * 0.00001, std::numeric_limits<size_t>::max()),
-                                                            IVec(this->ur_ + width * 0.00001, std::numeric_limits<size_t>::max()));
-    for(const size_t &pointIdx : order)
-    {
-        const PointT &point = this->allMyPoints[pointIdx];
-        this->allMyPointsTree->insert(IVec(point.x, point.y, point.z, pointIdx));
-    }
-    if(builtInOrder)
-    {
-        this->myPointsTree = this->allMyPointsTree;
-    }
-    else
-    {
-        this->myPointsTree = std::make_shared<OctTree<IVec>>(IVec(this->ll_ - width * 0.00001, std::numeric_limits<size_t>::max()),
-                                                             IVec(this->ur_ + width * 0.00001, std::numeric_limits<size_t>::max()));
-        for(const size_t &k : builtOrder)
-        {
-            const PointT &point = builtPoints[k];
-            this->myPointsTree->insert(IVec(point.x, point.y, point.z, k));
-        }
-    }
+    const auto pointIn = [](const std::vector<PointT> &treePoints) { return [&treePoints](size_t i) -> const PointT & { return treePoints[i]; }; };
+    this->allMyPointsTree = this->BuildPointsTree(order, pointIn(this->allMyPoints));
+    this->myPointsTree = builtInOrder ? this->allMyPointsTree : this->BuildPointsTree(builtOrder, pointIn(builtPoints));
+    endPhase("trees");
     const auto subdomainBegin = [pointsNum, count](size_t s) { return s * pointsNum / count; };
 
     // What the subdomains search: the rank's points, where there may be points of other
@@ -4619,6 +4694,7 @@ void Voronoi3D<PointT>::BuildFromThreadSubdomains([[maybe_unused]] bool otherRan
 
     std::vector<std::unique_ptr<Voronoi3D<PointT>>> &subdomains = this->threadSubdomains_.meshes;
     subdomains.resize(count);
+    // Made on this thread (a tessellation's construction may call MPI)
     for(size_t s = 0; s < count; ++s)
     {
         if(subdomains[s] == nullptr)
@@ -4629,47 +4705,32 @@ void Voronoi3D<PointT>::BuildFromThreadSubdomains([[maybe_unused]] bool otherRan
                 subdomains[s]->SetPointsManager(nullptr);
             #endif // MADVORO_WITH_MPI
         }
+    }
+    // In parallel: each subdomain releases its last build's trees
+    VOLT::HostParallelFor("madvoro.build.subdomains", count, [&](size_t s)
+    {
         Voronoi3D<PointT> &subdomain = *subdomains[s];
         subdomain.ll_ = this->ll_;
         subdomain.ur_ = this->ur_;
         subdomain.box_faces_ = this->box_faces_;
         subdomain.periodic_ = this->periodic_;
-        // Octree nodes come from one pool without a lock (spatial_ds), so subdomain threads
-        // must neither build nor destroy trees: release the trees of the last build here
+        // Release the trees of the last build here, not on the subdomain threads
         subdomain.allMyPointsTree = this->allMyPointsTree;
         subdomain.myPointsTree.reset();
         subdomain.rangeFinder.reset(); // (the last build's finder owns that build's tree of points other ranks sent)
         subdomain.sharedPointsTree_ = this->allMyPointsTree;
         subdomain.sharedRangeFinder_ = std::make_shared<SubdomainRangeFinder<PointT>>(pointsFinder, otherRankPoints, grid, static_cast<subdomain_t>(s));
-        subdomain.subdomainSearch_ = std::make_shared<SubdomainGhostSearch>(subdomain.sharedRangeFinder_.get(), pointsFinder.get());
+    });
+    // The searches are made on this thread: their range agents ask MPI for the rank and the size
+    for(size_t s = 0; s < count; ++s)
+    {
+        subdomains[s]->subdomainSearch_ = std::make_shared<SubdomainGhostSearch>(subdomains[s]->sharedRangeFinder_.get(), pointsFinder.get());
     }
 
-    std::vector<std::exception_ptr> errors(count);
+    // An exception of a subdomain is rethrown after all of them ran (the lowest subdomain's)
     const auto forEachSubdomain = [&](const auto &task)
     {
-        const auto run = [&](size_t s)
-        {
-            try
-            {
-                task(s);
-            }
-            catch(...)
-            {
-                errors[s] = std::current_exception();
-            }
-        };
-        // On Kokkos' host threads (one after another without Kokkos), also in a device
-        // build: a subdomain's geometry runs on its own thread (WithGeometryExecutor)
-        Geometry::HostParallelFor(count, [&run](size_t s)
-        {
-            const Geometry::SerialGeometryScope serialGeometry;
-            run(s);
-        });
-        for(const std::exception_ptr &error : errors)
-        {
-            if(error)
-                std::rethrow_exception(error);
-        }
+        VOLT::HostParallelFor("madvoro.build.subdomains", count, task);
     };
 
     // The mesh's points while searching: the built points, the bounding points (set by the
@@ -4678,16 +4739,13 @@ void Voronoi3D<PointT>::BuildFromThreadSubdomains([[maybe_unused]] bool otherRan
     this->del_.points_.resize(pointsNum + 4);
     const auto addOtherRankPoints = [&](const std::vector<PointT> &received)
     {
-        for(const PointT &point : received)
-        {
-            this->del_.points_.push_back(point);
-            otherRankPoints->Add(point);
-        }
+        this->del_.points_.insert(this->del_.points_.end(), received.begin(), received.end());
+        otherRankPoints->AddAll(received, voronoi_detail::GhostsParallelFor);
         grid->AddOtherRankPoints(received.begin(), received.end());
     };
 
     std::vector<std::vector<size_t>> subdomainIndices(count);
-    for(size_t s = 0; s < count; ++s)
+    VOLT::HostParallelFor("madvoro.build.subdomains", count, [&](size_t s)
     {
         // in the order of the build, so one subdomain is the same build as one domain
         std::vector<size_t> built(builtOrder.begin() + subdomainBegin(s), builtOrder.begin() + subdomainBegin(s + 1));
@@ -4696,17 +4754,28 @@ void Voronoi3D<PointT>::BuildFromThreadSubdomains([[maybe_unused]] bool otherRan
         {
             subdomainIndices[s].push_back(builtIndex[k]);
         }
-    }
+    });
+    endPhase("subdomain setup");
     forEachSubdomain([&](size_t s)
     {
-        subdomains[s]->radiuses = this->radiuses; // (copied here, in parallel)
+        // A subdomain reads and writes the radii of its own points only (by their index
+        // among the rank's points): copy those, not the whole array
+        std::vector<double> &radii = subdomains[s]->radiuses;
+        radii.resize(this->radiuses.size());
+        for(const size_t &pointIdx : subdomainIndices[s])
+        {
+            radii[pointIdx] = this->radiuses[pointIdx];
+        }
         subdomains[s]->BeginSubdomain(this->allMyPoints, subdomainIndices[s]);
     });
+    endPhase("subdomain Delaunay");
     if(knownGhosts != nullptr)
     {
         addOtherRankPoints(*knownGhosts);
     }
 
+    // The setup's wall time exchanging last build's ghosts with other ranks, and adding them
+    double exchangingLastGhosts = 0, addingLastGhosts = 0;
     #ifdef MADVORO_WITH_MPI
         // As BringGhostPointsToBuild does with other ranks
         int size = 1;
@@ -4718,7 +4787,10 @@ void Voronoi3D<PointT>::BuildFromThreadSubdomains([[maybe_unused]] bool otherRan
         {
             const MPI_Comm comm = MPI_COMM_WORLD;
             MPI_Comm_size(comm, &size);
+            auto setupStart = std::chrono::high_resolution_clock::now();
             auto [ghostPointsFromLastBuild, alreadySentPoints1, alreadyRecvPoints1] = this->InitialGhostPointsExchange(comm);
+            exchangingLastGhosts = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - setupStart).count();
+            setupStart = std::chrono::high_resolution_clock::now();
             std::vector<int> alreadySentProcs;
             std::vector<std::vector<size_t>> alreadySentPoints2, alreadyRecvPoints2;
             for(rank_t _rank = 0; _rank < size; _rank++)
@@ -4737,6 +4809,7 @@ void Voronoi3D<PointT>::BuildFromThreadSubdomains([[maybe_unused]] bool otherRan
             this->SetGhostArray(alreadyRecvProcs, alreadyRecvPoints2);
             addOtherRankPoints(ghostPointsFromLastBuild);
             pointsContainer.emplace(alreadySentProcs, alreadySentPoints2);
+            addingLastGhosts = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - setupStart).count();
 
             const std::shared_ptr<EnvironmentAgent<PointT>> envAgent = this->pointsManager->getEnvironmentAgent();
             if(!envAgent)
@@ -4745,6 +4818,7 @@ void Voronoi3D<PointT>::BuildFromThreadSubdomains([[maybe_unused]] bool otherRan
             }
             bigRangeAgent.emplace(pointsFinder.get(), envAgent, *pointsContainer, comm);
             smallRangeAgent.emplace(pointsFinder.get(), envAgent, *pointsContainer, comm);
+            voronoi_detail::AnswerSearchesOnThreads(comm, *bigRangeAgent, *smallRangeAgent);
             int rank;
             MPI_Comm_rank(comm, &rank);
             for(const std::unique_ptr<Voronoi3D<PointT>> &subdomain : subdomains)
@@ -4757,12 +4831,29 @@ void Voronoi3D<PointT>::BuildFromThreadSubdomains([[maybe_unused]] bool otherRan
         const int size = 1;
     #endif // MADVORO_WITH_MPI
 
+    // The ghost rounds' wall time by part: the subdomains' preparing and searching (on the threads), the rank
+    // thread's exchange with other ranks, and the wait for the end-of-round reduction; and the searches sent
+    double preparing = 0, exchanging = 0, searchingTime = 0, waiting = 0;
+    // and within the exchange: the query batches (of which answering other ranks, and communicating)
+    double batches = 0, answering = 0, communicating = 0;
+    size_t searchesSent = 0;
+    auto partStart = std::chrono::high_resolution_clock::now();
+    // the ghost rounds' setup on the rank thread: last build's ghosts and the search agents
+    const double settingUp = std::chrono::duration<double>(partStart - phaseStart).count();
+    const auto endPart = [&partStart](double &total)
+    {
+        const auto now = std::chrono::high_resolution_clock::now();
+        total += std::chrono::duration<double>(now - partStart).count();
+        partStart = now;
+    };
     size_t rounds = 0;
     std::vector<char> searching(count, 0);
     while(true)
     {
         rounds++;
+        partStart = std::chrono::high_resolution_clock::now();
         forEachSubdomain([&](size_t s) { searching[s] = subdomains[s]->PrepareSubdomainRound() ? 1 : 0; });
+        endPart(preparing);
         int finished = std::none_of(searching.begin(), searching.end(), [](char c) { return c != 0; }) ? 1 : 0;
         #ifdef MADVORO_WITH_MPI
             MPI_Request finishedReq;
@@ -4793,50 +4884,69 @@ void Voronoi3D<PointT>::BuildFromThreadSubdomains([[maybe_unused]] bool otherRan
                         smallOrigins.emplace_back(s, j);
                     }
                 }
+                searchesSent += bigQueries.size() + smallQueries.size();
                 const auto giveAnswers = [&](const auto &batchInfo, const std::vector<std::pair<size_t, size_t>> &origins, bool big)
                 {
-                    // the points of this batch, by position (a received point is in exactly one answer)
-                    std::map<std::array<double, 3>, size_t> received;
+                    // the batch's points are added after the points other ranks sent so far
                     const size_t first = rankPointsNum + otherRankPoints->Points().size();
-                    for(size_t i = 0; i < batchInfo.result.size(); ++i)
-                    {
-                        received.emplace(std::array<double, 3>{batchInfo.result[i].x, batchInfo.result[i].y, batchInfo.result[i].z}, first + i);
-                    }
                     for(const auto &answer : batchInfo.queriesAnswers)
                     {
-                        if(answer.finalResults.empty())
+                        if(answer.resultIndices.empty())
                             continue;
                         typename SubdomainGhostSearch::OtherRankAnswer given{big, origins[answer.id].second, {}};
-                        for(const PointT &point : answer.finalResults)
+                        for(const size_t &index : answer.resultIndices)
                         {
-                            given.points.push_back(received.at(std::array<double, 3>{point.x, point.y, point.z}));
+                            given.points.push_back(first + index);
                         }
                         subdomains[origins[answer.id].first]->subdomainSearch_->otherRankAnswers.push_back(std::move(given));
                     }
                 };
-                QueryBatchInfo<BigRangeQueryData<PointT>, PointT> bigBatchInfo = bigRangeAgent->runBatch(bigQueries);
+                const auto runBatch = [&](auto &agent, const auto &queries)
+                {
+                    const auto batchStart = std::chrono::high_resolution_clock::now();
+                    auto batchInfo = agent->runBatch(queries);
+                    batches += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - batchStart).count();
+                    answering += batchInfo.answeringSeconds;
+                    communicating += batchInfo.communicatingSeconds;
+                    return batchInfo;
+                };
+                QueryBatchInfo<BigRangeQueryData<PointT>, PointT> bigBatchInfo = runBatch(bigRangeAgent, bigQueries);
                 this->SetGhostArray(bigRangeAgent->getRecvProc(), bigRangeAgent->getRecvPoints());
                 giveAnswers(bigBatchInfo, bigOrigins, true);
                 addOtherRankPoints(bigBatchInfo.result);
-                QueryBatchInfo<SmallRangeQueryData<PointT>, PointT> smallBatchInfo = smallRangeAgent->runBatch(smallQueries);
+                QueryBatchInfo<SmallRangeQueryData<PointT>, PointT> smallBatchInfo = runBatch(smallRangeAgent, smallQueries);
                 this->SetGhostArray(smallRangeAgent->getRecvProc(), smallRangeAgent->getRecvPoints());
                 giveAnswers(smallBatchInfo, smallOrigins, false);
                 addOtherRankPoints(smallBatchInfo.result);
             }
         #endif // MADVORO_WITH_MPI
+        endPart(exchanging);
         forEachSubdomain([&](size_t s) { subdomains[s]->FinishSubdomainRound(*otherRankPoints); });
+        endPart(searchingTime);
         #ifdef MADVORO_WITH_MPI
             if(otherRanks)
             {
                 MPI_Wait(&finishedReq, MPI_STATUS_IGNORE);
             }
         #endif // MADVORO_WITH_MPI
+        endPart(waiting);
         if(finished == size)
         {
             break;
         }
     }
 
+    endPhase("ghost rounds");
+    phaseTimes.emplace_back("(of which: setting up", settingUp);
+    phaseTimes.emplace_back("[of which: exchanging last ghosts", exchangingLastGhosts);
+    phaseTimes.emplace_back("adding them]", addingLastGhosts);
+    phaseTimes.emplace_back("preparing", preparing);
+    phaseTimes.emplace_back("exchanging on the rank thread", exchanging);
+    phaseTimes.emplace_back("[of which: query batches", batches);
+    phaseTimes.emplace_back("{of which: answering other ranks", answering);
+    phaseTimes.emplace_back("communicating}]", communicating);
+    phaseTimes.emplace_back("searching", searchingTime);
+    phaseTimes.emplace_back("waiting at the round's end)", waiting);
     #ifdef MADVORO_WITH_MPI
         if(otherRanks)
         {
@@ -4855,27 +4965,20 @@ void Voronoi3D<PointT>::BuildFromThreadSubdomains([[maybe_unused]] bool otherRan
     {
         std::cout << "Time for bringing ghosts (" << count << " thread subdomains): "
                   << std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - searchStart).count()
-                  << " seconds, " << rounds << " rounds" << std::endl;
+                  << " seconds, " << rounds << " rounds, " << searchesSent << " searches sent to other ranks" << std::endl;
     }
 
     forEachSubdomain([&](size_t s) { subdomains[s]->EndSubdomain(); });
+    endPhase("subdomain Voronoi (EndSubdomain)");
 
     std::vector<const Voronoi3D<PointT> *> parts;
     for(const std::unique_ptr<Voronoi3D<PointT>> &subdomain : subdomains)
     {
         parts.push_back(subdomain.get());
     }
-    // The merge reuses the memory of the rank's arrays (BuildInitialize emptied them), so a
-    // rebuild neither frees nor allocates them again
-    SubdomainMerge<PointT> storage;
-    storage.cellFaces = std::move(this->FacesInCell_);
-    storage.faceNeighbors = std::move(this->FaceNeighbors_);
-    storage.faceVertices = std::move(this->PointsInFace_);
-    storage.faceArea = std::move(this->area_);
-    storage.faceCM = std::move(this->Face_CM_);
-    storage.vertices = std::move(this->tetra_centers_);
-    storage.volume = std::move(this->volume_);
-    storage.CM = std::move(this->CM_);
+    // The merge reuses the last merge's arrays, which BuildInitialize kept with their
+    // elements, so a rebuild neither frees nor constructs them again
+    SubdomainMerge<PointT> storage = std::move(this->threadSubdomains_.storage);
     // Where each point a subdomain may have goes: the built points by their order in the
     // build, then the points other ranks sent after the bounding points
     constexpr size_t NOT_BUILT = std::numeric_limits<size_t>::max();
@@ -4890,6 +4993,7 @@ void Voronoi3D<PointT>::BuildFromThreadSubdomains([[maybe_unused]] bool otherRan
         mergedIndexOf[rankPointsNum + i] = pointsNum + 4 + i;
     }
     SubdomainMerge<PointT> merged = MergeSubdomains(parts, this->del_.points_, pointsNum, mergedIndexOf, rankPointsNum, std::move(storage));
+    endPhase("merge");
     this->del_.points_ = std::move(merged.points);
     this->del_.Norg_ = pointsNum;
     this->FacesInCell_ = std::move(merged.cellFaces);
@@ -4928,6 +5032,16 @@ void Voronoi3D<PointT>::BuildFromThreadSubdomains([[maybe_unused]] bool otherRan
     });
     this->SyncPartialBuildData(this->CM_, this->all_CM);
     this->ShiftPeriodicImageCMs();
+    endPhase("after merge");
+    if(rank == 0)
+    {
+        std::cout << "Thread subdomain build phases:";
+        for(const auto &[name, seconds] : phaseTimes)
+        {
+            std::cout << " " << name << " " << seconds << " s;";
+        }
+        std::cout << std::endl;
+    }
 }
 
 template <typename PointT>
@@ -4953,11 +5067,9 @@ void Voronoi3D<PointT>::BuildVoronoi(std::vector<size_t> const &order)
     // Flat copies of the Delaunay and of each point's tetrahedra. The tetrahedra are
     // kept in PointTetras_'s order, which decides the face numbering.
     flatMesh_ = Geometry::MakeFlatMesh(del_, PointTetras_);
-    const Geometry::FlatMeshView mesh = flatMesh_.View();
     const std::size_t Ntetra = del_.tetras_.size();
     flatVoronoi_ = Geometry::FlatVoronoi();
     flatVoronoi_.ResizeCellsAndTetras(Norg_, Ntetra);
-    const Geometry::FlatVoronoiView voronoi = flatVoronoi_.View();
     reportTime("flat mesh");
 
     // Circumcenters. GetRadius caches a tetrahedron's radius in R_ and its center in
@@ -4965,63 +5077,69 @@ void Voronoi3D<PointT>::BuildVoronoi(std::vector<size_t> const &order)
     // changed, so a positive R_ marks a center that is still valid. Reuse is only
     // trusted when no Delaunay change is pending.
     const bool reuseCenters = del_.newTetras_.empty() and del_.changed_tetras_.empty() and R_.size() >= Ntetra;
-    std::vector<std::uint8_t> computeCenter(Ntetra, 0);
-    Geometry::HostParallelFor(Ntetra, [&](std::size_t i)
+    VOLT::vector<std::uint8_t> computeCenter(Ntetra, 0);
     {
-        if(not ShouldCalcTetraRadius(del_.tetras_[i], Norg_))
-            return;
-        if(reuseCenters and R_[i] > 0)
-            voronoi.vertices[i] = Geometry::ToFlatPoint(tetra_centers_[i]);
-        else
-            computeCenter[i] = 1;
-    });
-    this->WithGeometryExecutor([&](auto &executor)
-    {
-        executor.SetMesh(flatMesh_);
-        executor.Circumcenters(computeCenter, flatVoronoi_);
-    });
-    Geometry::HostParallelFor(Ntetra, [&](std::size_t i)
-    {
-        if(computeCenter[i] != 0)
+        VOLT::vector<std::uint8_t> &compute = computeCenter;
+        VOLT::vector<Geometry::FlatPoint> &vertices = flatVoronoi_.vertices;
+        VOLT::HostParallelFor("madvoro.build.cells", Ntetra, [&](std::size_t i)
         {
-            if(voronoi.tetraStatus[i] == Geometry::GeometryStatus::Ok)
-                tetra_centers_[i] = PointT(voronoi.vertices[i].x, voronoi.vertices[i].y, voronoi.vertices[i].z);
-            return;
-        }
-        #ifndef NDEBUG
-            if(ShouldCalcTetraRadius(del_.tetras_[i], Norg_))
+            if(not ShouldCalcTetraRadius(del_.tetras_[i], Norg_))
+                return;
+            if(reuseCenters and R_[i] > 0)
+                vertices[i] = Geometry::ToFlatPoint(tetra_centers_[i]);
+            else
+                compute[i] = 1;
+        });
+    }
+    Geometry::ComputeCircumcenters(flatMesh_, computeCenter, flatVoronoi_);
+    {
+        const VOLT::vector<std::uint8_t> &compute = computeCenter;
+        VOLT::vector<Geometry::FlatPoint> &vertices = flatVoronoi_.vertices;
+        VOLT::vector<Geometry::GeometryStatus> &status = flatVoronoi_.tetraStatus;
+        VOLT::HostParallelFor("madvoro.build.cells", Ntetra, [&](std::size_t i)
+        {
+            if(compute[i] != 0)
             {
-                Geometry::FlatPoint check{0.0, 0.0, 0.0};
-                double radius = 0;
-                const Tetrahedron &tetra = del_.tetras_[i];
-                if(Geometry::Circumcenter(mesh.points[tetra.points[0]], mesh.points[tetra.points[1]], mesh.points[tetra.points[2]],
-                                          mesh.points[tetra.points[3]], check, radius) == Geometry::GeometryStatus::Ok)
-                    assert(check.x == voronoi.vertices[i].x and check.y == voronoi.vertices[i].y and check.z == voronoi.vertices[i].z);
+                if(status[i] == Geometry::GeometryStatus::Ok)
+                    tetra_centers_[i] = PointT(vertices[i].x, vertices[i].y, vertices[i].z);
+                return;
             }
-        #endif // NDEBUG
-    });
-    for(std::size_t i = 0; i < Ntetra; ++i)
-    {
-        if(voronoi.tetraStatus[i] == Geometry::GeometryStatus::NeedsHost)
+            #ifndef NDEBUG
+                if(ShouldCalcTetraRadius(del_.tetras_[i], Norg_))
+                {
+                    const Geometry::FlatMeshView mesh = flatMesh_.View();
+                    Geometry::FlatPoint check{0.0, 0.0, 0.0};
+                    double radius = 0;
+                    const Tetrahedron &tetra = del_.tetras_[i];
+                    if(Geometry::Circumcenter(mesh.points[tetra.points[0]], mesh.points[tetra.points[1]], mesh.points[tetra.points[2]],
+                                              mesh.points[tetra.points[3]], check, radius) == Geometry::GeometryStatus::Ok)
+                        assert(check.x == vertices[i].x and check.y == vertices[i].y and check.z == vertices[i].z);
+                }
+            #endif // NDEBUG
+        });
+        for(std::size_t i = 0; i < Ntetra; ++i)
         {
-            CalcTetraRadiusCenterHiPrecision(i);
-            voronoi.vertices[i] = Geometry::ToFlatPoint(tetra_centers_[i]);
-            voronoi.tetraStatus[i] = Geometry::GeometryStatus::Ok;
+            if(status[i] == Geometry::GeometryStatus::NeedsHost)
+            {
+                CalcTetraRadiusCenterHiPrecision(i);
+                vertices[i] = Geometry::ToFlatPoint(tetra_centers_[i]);
+                status[i] = Geometry::GeometryStatus::Ok;
+            }
         }
     }
-    this->WithGeometryExecutor([this](auto &executor) { executor.SetVertices(this->flatVoronoi_); });
     reportTime("circumcenters");
 
     // Faces. Faces against points outside the domain (that are not periodic images) use a looser small-area cut.
-    std::vector<std::uint8_t> looseAreaCut(del_.points_.size());
-    Geometry::HostParallelFor(looseAreaCut.size(), [&](std::size_t p)
+    VOLT::vector<std::uint8_t> looseAreaCut(del_.points_.size());
     {
-        looseAreaCut[p] = (IsPointOutsideBox(p) and not IsPeriodicImage(p)) ? 1 : 0;
-    });
-    const Geometry::FaceBuildReport report = this->WithGeometryExecutor([&](auto &executor)
-    {
-        return executor.BuildFaces(order, looseAreaCut, flatVoronoi_);
-    });
+        VOLT::vector<std::uint8_t> &loose = looseAreaCut;
+        VOLT::HostParallelFor("madvoro.build.cells", loose.size(), [&](std::size_t p)
+        {
+            loose[p] = (IsPointOutsideBox(p) and not IsPeriodicImage(p)) ? 1 : 0;
+        });
+    }
+    const VOLT::vector<Geometry::flat_index_t> buildOrder(order);
+    const Geometry::FaceBuildReport report = Geometry::ComputeFaces(flatMesh_, buildOrder, looseAreaCut, flatVoronoi_);
     if(report.result.error != Geometry::FaceBuildError::None)
     {
         const size_t point = report.point;
@@ -5068,18 +5186,18 @@ void Voronoi3D<PointT>::BuildVoronoi(std::vector<size_t> const &order)
     reportTime("faces");
 
     // The tessellation in the containers the rest of Voronoi3D reads
-    const Geometry::ConstFlatVoronoiView faces = static_cast<const Geometry::FlatVoronoi &>(flatVoronoi_).View();
+    const Geometry::ConstFlatVoronoiView faces = std::as_const(flatVoronoi_).View();
     const std::size_t Nfaces = faces.faceCount;
     FacesInCell_.resize(Norg_);
     PointsInFace_.resize(Nfaces);
     FaceNeighbors_.resize(Nfaces);
     area_.resize(Nfaces);
     Face_CM_.resize(Nfaces);
-    Geometry::HostParallelFor(Norg_, [&](std::size_t c)
+    VOLT::HostParallelFor("madvoro.build.cells", Norg_, [&](std::size_t c)
     {
         FacesInCell_[c].assign(faces.cellFaces + faces.cellFaceOffsets[c], faces.cellFaces + faces.cellFaceOffsets[c + 1]);
     });
-    Geometry::HostParallelFor(Nfaces, [&](std::size_t f)
+    VOLT::HostParallelFor("madvoro.build.cells", Nfaces, [&](std::size_t f)
     {
         PointsInFace_[f].assign(faces.faceVertices + faces.faceVertexOffsets[f], faces.faceVertices + faces.faceVertexOffsets[f + 1]);
         FaceNeighbors_[f] = std::make_pair(faces.faceNeighbor0[f], faces.faceNeighbor1[f]);

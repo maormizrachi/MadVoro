@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include "../exception/MadVoroException.hpp"
 #include "RangeQueryData.h"
 
@@ -111,6 +112,44 @@ public:
         return this->addPointsAsSent(rank, std::vector<size_t>({point}));
     }
 
+    // Answering several ranks at once (one thread per rank) adds no rank, so the ranks are added first, on one
+    // thread. After, the ones added and given no points are removed, and the rest ordered by their first
+    // answer with points, as adding them one by one, in the order the queries came, would have.
+    inline void addRanksBeforeAnswering(const std::vector<int> &ranks)
+    {
+        this->firstRankAdded = this->sentProc.size();
+        for(const int &rank : ranks)
+        {
+            if(this->findRankIndex(rank) == this->sentProc.size())
+            {
+                this->initializeNewRank(rank);
+            }
+        }
+    }
+
+    inline void keepRanksGivenPoints(const std::vector<int> &ranksGivenPoints)
+    {
+        std::vector<int> addedProc;
+        std::vector<std::vector<size_t>> addedData;
+        std::vector<ImageSets> addedSets;
+        for(const int &rank : ranksGivenPoints)
+        {
+            const size_t index = this->findRankIndex(rank);
+            if(index >= this->firstRankAdded and index < this->sentProc.size())
+            {
+                addedProc.push_back(rank);
+                addedData.push_back(std::move(this->sentData[index]));
+                addedSets.push_back(std::move(this->sentDataSetByImage[index]));
+            }
+        }
+        this->sentProc.resize(this->firstRankAdded);
+        this->sentData.resize(this->firstRankAdded);
+        this->sentDataSetByImage.resize(this->firstRankAdded);
+        this->sentProc.insert(this->sentProc.end(), addedProc.begin(), addedProc.end());
+        std::move(addedData.begin(), addedData.end(), std::back_inserter(this->sentData));
+        std::move(addedSets.begin(), addedSets.end(), std::back_inserter(this->sentDataSetByImage));
+    }
+
     std::vector<int> sentProc;
     std::vector<std::vector<size_t>> sentData;
     std::vector<ImageSets> sentDataSetByImage;
@@ -118,6 +157,7 @@ public:
     const PointsSet emptySet = PointsSet();
 
 private:
+    size_t firstRankAdded = 0; // by addRanksBeforeAnswering
 
     inline size_t findRankIndex(int rank) const
     {

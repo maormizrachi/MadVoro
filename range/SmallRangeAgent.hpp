@@ -121,6 +121,10 @@ private:
                 }
                 return result;
             }
+
+            // (see AnswerAgent)
+            void beforeAnsweringRanks(const std::vector<int> &ranks) override { this->pointsContainer.addRanksBeforeAnswering(ranks); }
+            void afterAnsweringRanks(const std::vector<int> &ranksGivenPoints) override { this->pointsContainer.keepRanksGivenPoints(ranksGivenPoints); }
         #endif // MADVORO_WITH_MPI
 
     private:
@@ -181,7 +185,9 @@ public:
         #ifdef MADVORO_WITH_MPI
             this->ansAgent = new SmallRangeAnswerAgent(rangeFinder, pointsContainer, comm);
             this->talkAgent = new SmallRangeTalkAgent(envAgent, comm);
-            this->queryAgent = new BuffersManagerQueryAgent<SmallRangeQueryData<PointT>, PointT>(this->talkAgent, this->ansAgent, false /* dont send messages to self */, comm);
+            // all of a batch's queries are known at its start: sent together, answered together
+            this->queryAgent = new ThreePhasesQueryAgent<SmallRangeQueryData<PointT>, PointT>(this->talkAgent, this->ansAgent, false /* dont send messages to self */, comm);
+            // this->queryAgent = new BuffersManagerQueryAgent<SmallRangeQueryData<PointT>, PointT>(this->talkAgent, this->ansAgent, false /* dont send messages to self */, comm);
             // this->queryAgent = new BusyWaitQueryAgent<SmallRangeQueryData<PointT>, PointT>(this->talkAgent, this->ansAgent, false /* dont send messages to self */, comm);
         #else // MADVORO_WITH_MPI
             this->ansAgent = new SmallRangeAnswerAgent(rangeFinder);
@@ -212,6 +218,12 @@ public:
         {
             return this->queryAgent->runBatch(queries);
         };
+
+        // (see QueryAgent::setParallelFor)
+        inline void setParallelFor(typename QueryAgent<SmallRangeQueryData<PointT>, PointT>::ParallelFor loop)
+        {
+            this->queryAgent->setParallelFor(std::move(loop));
+        }
     #endif // MADVORO_WITH_MPI
 
     #ifdef MADVORO_WITH_MPI

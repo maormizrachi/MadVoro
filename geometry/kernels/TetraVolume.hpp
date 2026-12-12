@@ -3,7 +3,7 @@
 
 #include "../FlatMesh.hpp"
 #include "../FlatVoronoi.hpp"
-#include "../../portability/Math.hpp"
+#include "VOLT/Math.hpp"
 
 namespace MadVoro
 {
@@ -21,7 +21,7 @@ namespace detail
     floating-point determinant is certified by orient3d's static error bound (the
     value orient3d itself returns then). Returns NeedsHost otherwise, where orient3d
     would continue in exact arithmetic; the host then calls orient3d. */
-MADVORO_INLINE_FUNCTION GeometryStatus TetraVolume(const FlatPoint &p0, const FlatPoint &p1, const FlatPoint &p2,
+VOLT_INLINE_FUNCTION GeometryStatus TetraVolume(const FlatPoint &p0, const FlatPoint &p1, const FlatPoint &p2,
                                                    const FlatPoint &p3, double &volume)
 {
     const double adx = p0.x - p3.x;
@@ -42,13 +42,13 @@ MADVORO_INLINE_FUNCTION GeometryStatus TetraVolume(const FlatPoint &p0, const Fl
     const double bdxady = bdx * ady;
 
     const double det = adz * (bdxcdy - cdxbdy) + bdz * (cdxady - adxcdy) + cdz * (adxbdy - bdxady);
-    const double permanent = (Portable::Abs(bdxcdy) + Portable::Abs(cdxbdy)) * Portable::Abs(adz) +
-                             (Portable::Abs(cdxady) + Portable::Abs(adxcdy)) * Portable::Abs(bdz) +
-                             (Portable::Abs(adxbdy) + Portable::Abs(bdxady)) * Portable::Abs(cdz);
+    const double permanent = (VOLT::Abs(bdxcdy) + VOLT::Abs(cdxbdy)) * VOLT::Abs(adz) +
+                             (VOLT::Abs(cdxady) + VOLT::Abs(adxcdy)) * VOLT::Abs(bdz) +
+                             (VOLT::Abs(adxbdy) + VOLT::Abs(bdxady)) * VOLT::Abs(cdz);
     const double errbound = detail::ORIENT3D_ERRBOUND_A * permanent;
     if((det > errbound) || (-det > errbound))
     {
-        volume = Portable::Abs(det) / 6.0;
+        volume = VOLT::Abs(det) / 6.0;
         return GeometryStatus::Ok;
     }
     return GeometryStatus::NeedsHost;

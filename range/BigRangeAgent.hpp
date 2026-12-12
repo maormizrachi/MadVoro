@@ -10,6 +10,7 @@
     #include <mpi_utils/queryAgent/BusyWaitQueryAgent.hpp>
     #include <mpi_utils/queryAgent/WaitUntilAnsweredQueryAgent.hpp>
     #include <mpi_utils/queryAgent/BuffersManagerQueryAgent.hpp>
+    #include <mpi_utils/queryAgent/ThreePhasesQueryAgent.hpp>
     #include <MeshDecomposer3D/environment/hilbert/DistributedOctEnvAgent.hpp> 
     #include "SentPointsContainer.hpp"
     #include <mpi_utils/serialize/Serializer.hpp>
@@ -115,8 +116,12 @@ private:
                 }
                 return result;
             }
+
+            // (see AnswerAgent)
+            void beforeAnsweringRanks(const std::vector<int> &ranks) override { this->pointsContainer.addRanksBeforeAnswering(ranks); }
+            void afterAnsweringRanks(const std::vector<int> &ranksGivenPoints) override { this->pointsContainer.keepRanksGivenPoints(ranksGivenPoints); }
         #endif // MADVORO_WITH_MPI
-        
+
     private:
         const RangeFinder<PointT> *rangeFinder;
         #ifdef MADVORO_WITH_MPI
@@ -269,7 +274,9 @@ public:
         #ifdef MADVORO_WITH_MPI
             this->ansAgent = new BigRangeAnswerAgent(rangeFinder, pointsContainer, comm);
             this->talkAgent = new BigRangeTalkAgent(envAgent, comm);
-            this->queryAgent = new BuffersManagerQueryAgent<BigRangeQueryData<PointT>, PointT>(this->talkAgent, this->ansAgent, false /* dont send messages to self */, comm);
+            // all of a batch's queries are known at its start: sent together, answered together
+            this->queryAgent = new ThreePhasesQueryAgent<BigRangeQueryData<PointT>, PointT>(this->talkAgent, this->ansAgent, false /* dont send messages to self */, comm);
+            // this->queryAgent = new BuffersManagerQueryAgent<BigRangeQueryData<PointT>, PointT>(this->talkAgent, this->ansAgent, false /* dont send messages to self */, comm);
             // this->queryAgent = new BusyWaitQueryAgent<BigRangeQueryData<PointT>, PointT>(this->talkAgent, this->ansAgent, false /* dont send messages to self */, comm);
             //this->queryAgent = new WaitUntilAnsweredQueryAgent<BigRangeQueryData<PointT>, PointT>(this->talkAgent, this->ansAgent, false /* dont send messages to self */, comm);
         #else // MADVORO_WITH_MPI
@@ -291,6 +298,12 @@ public:
         {
             return this->queryAgent->runBatch(queries);
         };
+
+        // (see QueryAgent::setParallelFor)
+        inline void setParallelFor(typename QueryAgent<BigRangeQueryData<PointT>, PointT>::ParallelFor loop)
+        {
+            this->queryAgent->setParallelFor(std::move(loop));
+        }
     #endif // MADVORO_WITH_MPI
 
     std::vector<std::vector<size_t>> selfBatchAnswer(const std::vector<BigRangeQueryData<PointT>> &bigQueriesBatch, std::array<std::unordered_set<size_t>, NUM_IMAGE_CODES> &ignoreSets)

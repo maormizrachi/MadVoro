@@ -7,7 +7,8 @@
 #include <vector>
 
 #include "FlatMesh.hpp"
-#include "../portability/KokkosTypes.hpp"
+#include "VOLT/Macros.hpp"
+#include "VOLT/Vector.hpp"
 
 namespace MadVoro
 {
@@ -41,7 +42,7 @@ template<bool IsConst>
 struct BasicFlatVoronoiView
 {
     template<typename T>
-    using ptr = std::conditional_t<IsConst, const T *, T *>;
+    using ptr = std::conditional_t<IsConst, const T*, T*>;
 
     ptr<flat_index_t> cellFaceOffsets = nullptr;
     ptr<flat_index_t> cellFaces = nullptr;
@@ -66,7 +67,7 @@ struct BasicFlatVoronoiView
 
     //! \brief Read-only view of a writable one.
     template<bool OtherConst, typename = std::enable_if_t<IsConst && !OtherConst>>
-    MADVORO_INLINE_FUNCTION BasicFlatVoronoiView(const BasicFlatVoronoiView<OtherConst> &other)
+    VOLT_INLINE_FUNCTION BasicFlatVoronoiView(const BasicFlatVoronoiView<OtherConst> &other)
         : cellFaceOffsets(other.cellFaceOffsets), cellFaces(other.cellFaces),
           faceVertexOffsets(other.faceVertexOffsets), faceVertices(other.faceVertices),
           faceNeighbor0(other.faceNeighbor0), faceNeighbor1(other.faceNeighbor1),
@@ -77,28 +78,28 @@ struct BasicFlatVoronoiView
     {
     }
 
-    MADVORO_INLINE_FUNCTION flat_index_t CellFaceCount(flat_index_t cell) const
+    VOLT_INLINE_FUNCTION flat_index_t CellFaceCount(flat_index_t cell) const
     {
         return this->cellFaceOffsets[cell + 1] - this->cellFaceOffsets[cell];
     }
 
-    MADVORO_INLINE_FUNCTION flat_index_t CellFace(flat_index_t cell, flat_index_t k) const
+    VOLT_INLINE_FUNCTION flat_index_t CellFace(flat_index_t cell, flat_index_t k) const
     {
         return this->cellFaces[this->cellFaceOffsets[cell] + k];
     }
 
-    MADVORO_INLINE_FUNCTION flat_index_t FaceVertexCount(flat_index_t face) const
+    VOLT_INLINE_FUNCTION flat_index_t FaceVertexCount(flat_index_t face) const
     {
         return this->faceVertexOffsets[face + 1] - this->faceVertexOffsets[face];
     }
 
-    MADVORO_INLINE_FUNCTION flat_index_t FaceVertex(flat_index_t face, flat_index_t k) const
+    VOLT_INLINE_FUNCTION flat_index_t FaceVertex(flat_index_t face, flat_index_t k) const
     {
         return this->faceVertices[this->faceVertexOffsets[face] + k];
     }
 
     //! \brief The neighbor of `cell` across `face`.
-    MADVORO_INLINE_FUNCTION flat_index_t OtherSide(flat_index_t face, flat_index_t cell) const
+    VOLT_INLINE_FUNCTION flat_index_t OtherSide(flat_index_t face, flat_index_t cell) const
     {
         return (this->faceNeighbor0[face] == cell) ? this->faceNeighbor1[face] : this->faceNeighbor0[face];
     }
@@ -110,26 +111,27 @@ using ConstFlatVoronoiView = BasicFlatVoronoiView<true>;
 static_assert(std::is_trivially_copyable<FlatVoronoiView>::value, "FlatVoronoiView must be trivially copyable");
 static_assert(std::is_trivially_copyable<ConstFlatVoronoiView>::value, "ConstFlatVoronoiView must be trivially copyable");
 
-//! \brief Host storage of a flat Voronoi tessellation (layout as in BasicFlatVoronoiView).
+/*! \brief Storage of a flat Voronoi tessellation (layout as in BasicFlatVoronoiView), in VOLT vectors. View() is
+    the view of the host's elements; the geometry loops take the vectors they use from their stage. */
 struct FlatVoronoi
 {
-    std::vector<flat_index_t> cellFaceOffsets;
-    std::vector<flat_index_t> cellFaces;
-    std::vector<flat_index_t> faceVertexOffsets;
-    std::vector<flat_index_t> faceVertices;
-    std::vector<flat_index_t> faceNeighbor0;
-    std::vector<flat_index_t> faceNeighbor1;
-    std::vector<double> faceArea;
-    std::vector<FlatPoint> faceCM;
-    std::vector<double> cellVolume;
-    std::vector<FlatPoint> cellCM;
-    std::vector<double> maxRadius;
-    std::vector<GeometryStatus> cellStatus;
-    std::vector<FlatPoint> vertices;
-    std::vector<double> tetraRadius;
-    std::vector<GeometryStatus> tetraStatus;
-    //! \brief The cells in the order they were built (a Hilbert order), for cache-friendly traversal on the host
-    std::vector<flat_index_t> cellOrder;
+    VOLT::vector<flat_index_t> cellFaceOffsets;
+    VOLT::vector<flat_index_t> cellFaces;
+    VOLT::vector<flat_index_t> faceVertexOffsets;
+    VOLT::vector<flat_index_t> faceVertices;
+    VOLT::vector<flat_index_t> faceNeighbor0;
+    VOLT::vector<flat_index_t> faceNeighbor1;
+    VOLT::vector<double> faceArea;
+    VOLT::vector<FlatPoint> faceCM;
+    VOLT::vector<double> cellVolume;
+    VOLT::vector<FlatPoint> cellCM;
+    VOLT::vector<double> maxRadius;
+    VOLT::vector<GeometryStatus> cellStatus;
+    VOLT::vector<FlatPoint> vertices;
+    VOLT::vector<double> tetraRadius;
+    VOLT::vector<GeometryStatus> tetraStatus;
+    //! \brief The cells in the order they were built (a Hilbert order), for cache-friendly traversal
+    VOLT::vector<flat_index_t> cellOrder;
 
     flat_index_t CellCount() const { return this->cellVolume.size(); }
 
@@ -160,33 +162,42 @@ struct FlatVoronoi
         this->faceCM.assign(faceCount, FlatPoint{0.0, 0.0, 0.0});
     }
 
+    //! \brief The view of the host's elements (writable: the device's copies become stale)
     FlatVoronoiView View()
     {
-        FlatVoronoiView view;
-        view.cellFaceOffsets = this->cellFaceOffsets.data();
-        view.cellFaces = this->cellFaces.data();
-        view.faceVertexOffsets = this->faceVertexOffsets.data();
-        view.faceVertices = this->faceVertices.data();
-        view.faceNeighbor0 = this->faceNeighbor0.data();
-        view.faceNeighbor1 = this->faceNeighbor1.data();
-        view.faceArea = this->faceArea.data();
-        view.faceCM = this->faceCM.data();
-        view.cellVolume = this->cellVolume.data();
-        view.cellCM = this->cellCM.data();
-        view.maxRadius = this->maxRadius.data();
-        view.cellStatus = this->cellStatus.data();
-        view.vertices = this->vertices.data();
-        view.tetraRadius = this->tetraRadius.data();
-        view.tetraStatus = this->tetraStatus.data();
-        view.cellCount = this->CellCount();
-        view.faceCount = this->FaceCount();
-        view.tetraCount = this->TetraCount();
-        return view;
+        return MakeView<FlatVoronoiView>(*this, [](auto &values) { return values.data(); });
     }
 
+    //! \brief The read-only view of the host's elements
     ConstFlatVoronoiView View() const
     {
-        return const_cast<FlatVoronoi *>(this)->View();
+        return MakeView<ConstFlatVoronoiView>(*this, [](const auto &values) { return values.data(); });
+    }
+
+private:
+    template<typename ViewT, typename Self, typename Elements>
+    static ViewT MakeView(Self &self, const Elements &elements)
+    {
+        ViewT view;
+        view.cellFaceOffsets = elements(self.cellFaceOffsets);
+        view.cellFaces = elements(self.cellFaces);
+        view.faceVertexOffsets = elements(self.faceVertexOffsets);
+        view.faceVertices = elements(self.faceVertices);
+        view.faceNeighbor0 = elements(self.faceNeighbor0);
+        view.faceNeighbor1 = elements(self.faceNeighbor1);
+        view.faceArea = elements(self.faceArea);
+        view.faceCM = elements(self.faceCM);
+        view.cellVolume = elements(self.cellVolume);
+        view.cellCM = elements(self.cellCM);
+        view.maxRadius = elements(self.maxRadius);
+        view.cellStatus = elements(self.cellStatus);
+        view.vertices = elements(self.vertices);
+        view.tetraRadius = elements(self.tetraRadius);
+        view.tetraStatus = elements(self.tetraStatus);
+        view.cellCount = self.CellCount();
+        view.faceCount = self.FaceCount();
+        view.tetraCount = self.TetraCount();
+        return view;
     }
 };
 
@@ -221,7 +232,7 @@ FlatVoronoi MakeFlatVoronoi(const TessellationT &tess)
     for(flat_index_t c = 0; c < cellCount; ++c)
     {
         const auto &faces = tess.GetCellFaces(c);
-        flat.cellFaces.insert(flat.cellFaces.end(), faces.begin(), faces.end());
+        flat.cellFaces.append(faces.begin(), faces.end());
     }
 
     for(flat_index_t f = 0; f < faceCount; ++f)
@@ -237,7 +248,7 @@ FlatVoronoi MakeFlatVoronoi(const TessellationT &tess)
     for(flat_index_t f = 0; f < faceCount; ++f)
     {
         const auto &vertices = tess.GetPointsInFace(f);
-        flat.faceVertices.insert(flat.faceVertices.end(), vertices.begin(), vertices.end());
+        flat.faceVertices.append(vertices.begin(), vertices.end());
     }
     return flat;
 }
