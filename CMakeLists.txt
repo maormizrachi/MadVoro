@@ -144,6 +144,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/range/finders")
 endif()
 target_link_libraries(madvoro PUBLIC Boost::boost OpenMP::OpenMP_CXX)
 
+# ---------- VOLT: the loops of the build and its geometry, serially, on the host's threads or on a GPU ----------
+# Inside RICH, RICH adds VOLT first; standalone, install_deps.sh clones it into deps/VOLT (VOLT_WITH_KOKKOS selects
+# the GPU backend). Where each loop runs is configured at run time (features madvoro.build and madvoro.geometry).
+if(NOT TARGET VOLT::volt)
+  if(EXISTS "${_deps}/VOLT/CMakeLists.txt")
+    add_subdirectory("${_deps}/VOLT" "${CMAKE_BINARY_DIR}/deps/VOLT")
+  else()
+    find_package(VOLT CONFIG REQUIRED)
+  endif()
+endif()
+target_link_libraries(madvoro PUBLIC VOLT::volt_host)
+
 if(MADVORO_USE_EXACT_INTEGER_FALLBACK)
   target_compile_definitions(madvoro PUBLIC MADVORO_USE_EXACT_INTEGER_FALLBACK)
 endif()
@@ -170,6 +182,30 @@ if(MADVORO_WITH_VCL)
   target_include_directories(madvoro PUBLIC ${VCL_INCLUDE_DIR})
 endif()
 
+# The geometry stages (the Delaunay builder's, the clipping builder's and the face stage both share) are MadVoro's only
+# VOLT loops: the only files that link VOLT::volt, so with a CUDA or HIP Kokkos the only ones Kokkos' compiler sees.
+# They share madvoro's definitions and dependencies.
+add_library(madvoro_geometry OBJECT geometry/Geometry.cpp geometry/FaceStage.cpp geometry/ClipExecutor.cpp)
+set_target_properties(madvoro_geometry PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(madvoro_geometry PRIVATE $<TARGET_PROPERTY:madvoro,INTERFACE_INCLUDE_DIRECTORIES>)
+target_compile_definitions(madvoro_geometry PRIVATE $<TARGET_PROPERTY:madvoro,INTERFACE_COMPILE_DEFINITIONS>)
+target_compile_options(madvoro_geometry PRIVATE $<TARGET_PROPERTY:madvoro,INTERFACE_COMPILE_OPTIONS>)
+target_link_libraries(madvoro_geometry PRIVATE VOLT::volt Boost::boost)
+if(MADVORO_WITH_MPI)
+  target_link_libraries(madvoro_geometry PRIVATE MPI::MPI_CXX)
+endif()
+# Bit-identical geometry on every backend: no fused multiply-adds in the device's kernels (VOLT leaves them on unless
+# VOLT_STRICT_FP, which is for all of a build's loops; the host code is built with -ffp-contract=off for the same reason)
+if(VOLT_HAS_KOKKOS)
+  find_package(Kokkos CONFIG REQUIRED) # VOLT found it in its own directory: here for Kokkos_DEVICES
+  if("CUDA" IN_LIST Kokkos_DEVICES)
+    target_compile_options(madvoro_geometry PRIVATE --fmad=false -ffp-contract=off)
+  else()
+    target_compile_options(madvoro_geometry PRIVATE -ffp-contract=off)
+  endif()
+endif()
+target_sources(madvoro PRIVATE $<TARGET_OBJECTS:madvoro_geometry>)
+
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   if(MADVORO_BUILD_EXAMPLES OR MADVORO_BUILD_REGRESSION_TESTS)
     include(CTest)
@@ -189,7 +225,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   include(GNUInstallDirs)
   include(CMakePackageConfigHelpers)
 
-  install(TARGETS madvoro
+  set(_madvoro_install_targets madvoro)
+  install(TARGETS ${_madvoro_install_targets}
     EXPORT MadVoroTargets
     LIBRARY  DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE  DESTINATION ${CMAKE_INSTALL_LIBDIR}

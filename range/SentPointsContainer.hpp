@@ -6,6 +6,7 @@
 #include <vector>
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include "../exception/MadVoroException.hpp"
 #include "FlatOctTreeFinder.hpp"
 #include "RangeQueryData.h"
@@ -228,6 +229,57 @@ public:
         return this->addPointsAsSent(rank, std::vector<size_t>({point}));
     }
 
+    // Answering several ranks at once (one thread per rank) adds no rank, so the ranks are added first, on one
+    // thread. After, the ones added and given no points are removed, and the rest ordered by their first
+    // answer with points, as adding them one by one, in the order the queries came, would have.
+    inline void addRanksBeforeAnswering(const std::vector<int> &ranks)
+    {
+        this->firstRankAdded = this->sentProc.size();
+        for(const int &rank : ranks)
+        {
+            if(this->findRankIndexFast(rank) == this->sentProc.size())
+            {
+                this->initializeNewRank(rank);
+            }
+        }
+    }
+
+    inline void keepRanksGivenPoints(const std::vector<int> &ranksGivenPoints)
+    {
+        std::vector<int> addedProc;
+        std::vector<std::vector<size_t>> addedData;
+        std::vector<ImageBitsets> addedBitsets;
+        for(const int &rank : ranksGivenPoints)
+        {
+            const size_t index = this->findRankIndexFast(rank);
+            if(index >= this->firstRankAdded and index < this->sentProc.size())
+            {
+                addedProc.push_back(rank);
+                addedData.push_back(std::move(this->sentData[index]));
+                addedBitsets.push_back(std::move(this->sentDataBitsetByImage_[index]));
+            }
+        }
+        for(size_t s = this->firstRankAdded; s < this->sentProc.size(); ++s)
+        {
+            const int oldRank = this->sentProc[s];
+            if(oldRank >= 0 && static_cast<size_t>(oldRank) < this->rankToSlot_.size())
+            {
+                this->rankToSlot_[static_cast<size_t>(oldRank)] = -1;
+            }
+        }
+        this->sentProc.resize(this->firstRankAdded);
+        this->sentData.resize(this->firstRankAdded);
+        this->sentDataBitsetByImage_.resize(this->firstRankAdded);
+        for(size_t k = 0; k < addedProc.size(); ++k)
+        {
+            const size_t slot = this->sentProc.size();
+            this->sentProc.push_back(addedProc[k]);
+            this->sentData.push_back(std::move(addedData[k]));
+            this->sentDataBitsetByImage_.push_back(std::move(addedBitsets[k]));
+            this->registerRankSlot(addedProc[k], slot);
+        }
+    }
+
     std::vector<int> sentProc;
     std::vector<std::vector<size_t>> sentData;
     const std::vector<size_t> emptyVector = std::vector<size_t>();
@@ -236,6 +288,7 @@ private:
     size_t pointCount_ = 0;
     std::vector<ImageBitsets> sentDataBitsetByImage_;
     std::vector<int> rankToSlot_;
+    size_t firstRankAdded = 0; // by addRanksBeforeAnswering
 
     inline void registerRankSlot(int rank, size_t slot)
     {

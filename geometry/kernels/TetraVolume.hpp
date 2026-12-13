@@ -1,0 +1,54 @@
+#ifndef MADVORO_GEOMETRY_KERNELS_TETRA_VOLUME_HPP
+#define MADVORO_GEOMETRY_KERNELS_TETRA_VOLUME_HPP
+
+#include "../FlatMesh.hpp"
+#include "../FlatVoronoi.hpp"
+#include "VOLT/Math.hpp"
+
+namespace MadVoro
+{
+namespace Geometry
+{
+
+namespace detail
+{
+    // Shewchuk's static bound for orient3d, as in utils/Predicates3D_internal.hpp.
+    constexpr double ORIENT3D_EPSILON = 1.1102230246251565e-016;
+    constexpr double ORIENT3D_ERRBOUND_A = (7.0 + 56.0 * ORIENT3D_EPSILON) * ORIENT3D_EPSILON;
+} // namespace detail
+
+//! \brief |orient3d| / 6 when certified by orient3d's static error bound, NeedsHost otherwise.
+VOLT_INLINE_FUNCTION GeometryStatus TetraVolume(const FlatPoint &p0, const FlatPoint &p1, const FlatPoint &p2, const FlatPoint &p3, double &volume)
+{
+    const double adx = p0.x - p3.x;
+    const double bdx = p1.x - p3.x;
+    const double cdx = p2.x - p3.x;
+    const double ady = p0.y - p3.y;
+    const double bdy = p1.y - p3.y;
+    const double cdy = p2.y - p3.y;
+    const double adz = p0.z - p3.z;
+    const double bdz = p1.z - p3.z;
+    const double cdz = p2.z - p3.z;
+
+    const double bdxcdy = bdx * cdy;
+    const double cdxbdy = cdx * bdy;
+    const double cdxady = cdx * ady;
+    const double adxcdy = adx * cdy;
+    const double adxbdy = adx * bdy;
+    const double bdxady = bdx * ady;
+
+    const double det = adz * (bdxcdy - cdxbdy) + bdz * (cdxady - adxcdy) + cdz * (adxbdy - bdxady);
+    const double permanent = (VOLT::Abs(bdxcdy) + VOLT::Abs(cdxbdy)) * VOLT::Abs(adz) + (VOLT::Abs(cdxady) + VOLT::Abs(adxcdy)) * VOLT::Abs(bdz) + (VOLT::Abs(adxbdy) + VOLT::Abs(bdxady)) * VOLT::Abs(cdz);
+    const double errbound = detail::ORIENT3D_ERRBOUND_A * permanent;
+    if((det > errbound) or (-det > errbound))
+    {
+        volume = VOLT::Abs(det) / 6.0;
+        return GeometryStatus::Ok;
+    }
+    return GeometryStatus::NeedsHost;
+}
+
+} // namespace Geometry
+} // namespace MadVoro
+
+#endif // MADVORO_GEOMETRY_KERNELS_TETRA_VOLUME_HPP

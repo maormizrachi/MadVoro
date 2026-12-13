@@ -42,6 +42,9 @@ clone_if_missing "spatial_ds" "git@github.com:maormizrachi/spatial_ds.git"
 # environment agents, indexing kernels)
 clone_if_missing "MeshDecomposer3D" "git@github.com:maormizrachi/MeshDecomposer3D.git"
 
+# VOLT: loops serially, on the host's threads or on a GPU (required)
+clone_if_missing "VOLT" "git@github.com:maormizrachi/VOLT.git"
+
 echo ""
 echo "=== Done ==="
 echo ""

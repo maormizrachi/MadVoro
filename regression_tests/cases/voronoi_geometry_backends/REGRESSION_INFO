@@ -1,0 +1,7 @@
+# MadVoro geometry on every VOLT backend (host threads; the device with Kokkos) matches serial bit for bit (serial + MPI)
+TAGS="serial mpi"
+CATEGORY="code_correctness"
+CHECK_FUNCTION="check_voronoi_geometry_backends_case"
+TIMEOUT=1800
+MPI_NP=16
+SLURM_PARTITION=bigrun

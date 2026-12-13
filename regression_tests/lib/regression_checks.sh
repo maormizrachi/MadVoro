@@ -188,3 +188,216 @@ check_voronoi_mock_mesh_periodic_case() {
     REGRESSION_CHECK_MSG="Periodic MockMesh rebalance passed (rel_error_after=${rel_error_after})"
     return 0
 }
+
+check_voronoi_partial_build_case() {
+    local run_dir="$1"
+    local start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/voronoi_partial_build_metrics.txt"
+    local pass_flag
+    local subset
+
+    check_no_fatal_markers "$stdout_log" "$stderr_log" || return 1
+    is_nonempty_and_newer "$metrics_file" "$start_epoch" || return 1
+
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        REGRESSION_CHECK_MSG="failed to parse voronoi partial build metrics"
+        return 1
+    fi
+    for subset in half_box scattered_third full_rebuild; do
+        if [[ "$(awk -v k="${subset}_pass" '$1 == k { print $2 }' "$metrics_file")" != "1" ]]; then
+            REGRESSION_CHECK_MSG="$(grep -m1 "^${subset}:" "$stdout_log" 2>/dev/null || echo "${subset} did not pass")"
+            return 1
+        fi
+    done
+    if [[ "$pass_flag" != "1" ]]; then
+        REGRESSION_CHECK_MSG="voronoi_partial_build test reported pass=${pass_flag}"
+        return 1
+    fi
+
+    REGRESSION_CHECK_MSG="PASS (half_box rel_error=$(awk '$1 == "half_box_max_rel_error" { print $2 }' "$metrics_file"), scattered_third rel_error=$(awk '$1 == "scattered_third_max_rel_error" { print $2 }' "$metrics_file"))"
+    return 0
+}
+
+check_voronoi_flat_layout_case() {
+    local run_dir="$1"
+    local start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/voronoi_flat_layout_metrics.txt"
+    local pass_flag
+    local mesh_errors
+    local voronoi_errors
+
+    check_no_fatal_markers "$stdout_log" "$stderr_log" || return 1
+    is_nonempty_and_newer "$metrics_file" "$start_epoch" || return 1
+
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    mesh_errors=$(awk '$1 == "flat_mesh_errors" { print $2 }' "$metrics_file")
+    voronoi_errors=$(awk '$1 == "flat_voronoi_errors" { print $2 }' "$metrics_file")
+    if [[ -z "$pass_flag" || -z "$mesh_errors" || -z "$voronoi_errors" ]]; then
+        REGRESSION_CHECK_MSG="failed to parse voronoi flat layout metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        REGRESSION_CHECK_MSG="voronoi_flat_layout failed (flat_mesh_errors=${mesh_errors}, flat_voronoi_errors=${voronoi_errors})"
+        return 1
+    fi
+
+    REGRESSION_CHECK_MSG="PASS (flat mesh and Voronoi layouts consistent)"
+    return 0
+}
+
+check_voronoi_thread_subdomains_case() {
+    local run_dir="$1"
+    local start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/voronoi_thread_subdomains_metrics.txt"
+    local pass_flag
+
+    check_no_fatal_markers "$stdout_log" "$stderr_log" || return 1
+    is_nonempty_and_newer "$metrics_file" "$start_epoch" || return 1
+
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        REGRESSION_CHECK_MSG="failed to parse voronoi thread subdomains metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        REGRESSION_CHECK_MSG="voronoi_thread_subdomains: subdomain builds differ from the build as one domain ($(grep -vE '^(mode|pass) ' "$metrics_file" | tr '\n' ' '))"
+        return 1
+    fi
+
+    REGRESSION_CHECK_MSG="PASS (subdomain builds match the build as one domain)"
+    return 0
+}
+
+check_voronoi_thread_subdomains_mpi_case() {
+    local run_dir="$1"
+    local start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/voronoi_thread_subdomains_mpi_metrics.txt"
+    local pass_flag
+
+    check_no_fatal_markers "$stdout_log" "$stderr_log" || return 1
+    is_nonempty_and_newer "$metrics_file" "$start_epoch" || return 1
+
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        REGRESSION_CHECK_MSG="failed to parse voronoi thread subdomains (MPI) metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        REGRESSION_CHECK_MSG="voronoi_thread_subdomains_mpi: subdomain builds differ from building each rank as one domain ($(awk '$1 == "failed" { print $2 }' "$metrics_file" | tr '\n' ' '))"
+        return 1
+    fi
+
+    REGRESSION_CHECK_MSG="PASS (subdomain builds on several ranks match building each rank as one domain)"
+    return 0
+}
+
+check_voronoi_clipping_builder_case() {
+    local run_dir="$1"
+    local start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/voronoi_clipping_builder_metrics.txt"
+    local pass_flag
+
+    check_no_fatal_markers "$stdout_log" "$stderr_log" || return 1
+    is_nonempty_and_newer "$metrics_file" "$start_epoch" || return 1
+
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        REGRESSION_CHECK_MSG="failed to parse voronoi clipping builder metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        REGRESSION_CHECK_MSG="voronoi_clipping_builder: clipped cells differ from the Delaunay builder's ($(awk '$1 == "failed" { print $2 }' "$metrics_file" | tr '\n' ' '))"
+        return 1
+    fi
+
+    REGRESSION_CHECK_MSG="PASS (clipped cells match the Delaunay builder's)"
+    return 0
+}
+
+check_voronoi_clipping_cartesian_case() {
+    local run_dir="$1"
+    local start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/voronoi_clipping_cartesian_metrics.txt"
+    local pass_flag
+
+    check_no_fatal_markers "$stdout_log" "$stderr_log" || return 1
+    is_nonempty_and_newer "$metrics_file" "$start_epoch" || return 1
+
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        REGRESSION_CHECK_MSG="failed to parse voronoi clipping cartesian metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        REGRESSION_CHECK_MSG="voronoi_clipping_cartesian: clipped cells are not the grid's cubes ($(awk '$1 == "failed" { print $2 }' "$metrics_file" | tr '\n' ' '))"
+        return 1
+    fi
+
+    REGRESSION_CHECK_MSG="PASS (clipped cells are the grid's cubes in every build)"
+    return 0
+}
+
+check_voronoi_geometry_backends_case() {
+    local run_dir="$1"
+    local start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/voronoi_geometry_backends_metrics.txt"
+    local pass_flag
+    local backend
+
+    check_no_fatal_markers "$stdout_log" "$stderr_log" || return 1
+    is_nonempty_and_newer "$metrics_file" "$start_epoch" || return 1
+
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    backend=$(awk '$1 == "backend" { print $2 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        REGRESSION_CHECK_MSG="failed to parse voronoi geometry backends metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        REGRESSION_CHECK_MSG="voronoi_geometry_backends: geometry on ${backend} differs from serial ($(grep -E '_differences' "$metrics_file" | tr '\n' ' '))"
+        return 1
+    fi
+
+    REGRESSION_CHECK_MSG="PASS (geometry on ${backend} matches serial)"
+    return 0
+}
+
+check_voronoi_face_cleanup_case() {
+    local run_dir="$1"
+    local start_epoch="$2"
+    local stdout_log="$3"
+    local stderr_log="$4"
+    local metrics_file="${run_dir}/voronoi_face_cleanup_metrics.txt"
+    local pass_flag
+
+    check_no_fatal_markers "$stdout_log" "$stderr_log" || return 1
+    is_nonempty_and_newer "$metrics_file" "$start_epoch" || return 1
+
+    pass_flag=$(awk '$1 == "pass" { print $2 }' "$metrics_file")
+    if [[ -z "$pass_flag" ]]; then
+        REGRESSION_CHECK_MSG="failed to parse voronoi face cleanup metrics"
+        return 1
+    fi
+    if [[ "$pass_flag" != "1" ]]; then
+        REGRESSION_CHECK_MSG="voronoi_face_cleanup: faces with fewer than three vertices kept ($(grep -v '^pass ' "$metrics_file" | tr '\n' ' '))"
+        return 1
+    fi
+
+    REGRESSION_CHECK_MSG="PASS (no face kept with fewer than three vertices, one face per wall ghost)"
+    return 0
+}

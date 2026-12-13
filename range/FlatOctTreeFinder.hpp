@@ -214,15 +214,16 @@ namespace MadVoro
                 return A.DistSq > B.DistSq;
             };
 
-            Heap_.clear();
+            auto &Heap = SearchHeap();
+            Heap.clear();
             const coord_type RootDistSq = BoxDistanceSquared(Nodes_[0], Point);
-            Heap_.push_back(HeapEntry{RootDistSq, ~std::int32_t{0}});
+            Heap.push_back(HeapEntry{RootDistSq, ~std::int32_t{0}});
 
-            while(!Heap_.empty())
+            while(!Heap.empty())
             {
-                std::pop_heap(Heap_.begin(), Heap_.end(), HeapGreater);
-                const HeapEntry Current = Heap_.back();
-                Heap_.pop_back();
+                std::pop_heap(Heap.begin(), Heap.end(), HeapGreater);
+                const HeapEntry Current = Heap.back();
+                Heap.pop_back();
 
                 if(Current.DistSq >= ClosestDistSq)
                 {
@@ -243,8 +244,8 @@ namespace MadVoro
                             BoxDistanceSquared(Nodes_[static_cast<std::size_t>(~ChildCode)], Point);
                         if(ChildDistSq < ClosestDistSq)
                         {
-                            Heap_.push_back(HeapEntry{ChildDistSq, ChildCode});
-                            std::push_heap(Heap_.begin(), Heap_.end(), HeapGreater);
+                            Heap.push_back(HeapEntry{ChildDistSq, ChildCode});
+                            std::push_heap(Heap.begin(), Heap.end(), HeapGreater);
                         }
                     }
                     else
@@ -282,8 +283,82 @@ namespace MadVoro
                 }
             }
 
-            Heap_.clear();
+            Heap.clear();
             return std::sqrt(ClosestDistSq);
+        }
+
+        // Index of the closest point in the tree to Point (thread-safe).
+        std::size_t ClosestPointIndex(const PointT &Point) const
+        {
+            coord_type ClosestDistSq = std::numeric_limits<coord_type>::max();
+            std::size_t ClosestIdx = 0;
+            if(Nodes_.empty())
+            {
+                return ClosestIdx;
+            }
+            const auto HeapGreater = [](const HeapEntry &A, const HeapEntry &B) noexcept {
+                return A.DistSq > B.DistSq;
+            };
+            auto &Heap = SearchHeap();
+            Heap.clear();
+            Heap.push_back(HeapEntry{BoxDistanceSquared(Nodes_[0], Point), ~std::int32_t{0}});
+            while(!Heap.empty())
+            {
+                std::pop_heap(Heap.begin(), Heap.end(), HeapGreater);
+                const HeapEntry Current = Heap.back();
+                Heap.pop_back();
+                if(Current.DistSq >= ClosestDistSq)
+                {
+                    break;
+                }
+                const FlatOctNode &Node = Nodes_[static_cast<std::size_t>(~Current.Code)];
+                for(int c = 0; c < 8; ++c)
+                {
+                    const std::int32_t ChildCode = Node.Child[c];
+                    if(ChildCode == kEmptyChild)
+                    {
+                        continue;
+                    }
+                    if(ChildCode < 0)
+                    {
+                        const coord_type ChildDistSq =
+                            BoxDistanceSquared(Nodes_[static_cast<std::size_t>(~ChildCode)], Point);
+                        if(ChildDistSq < ClosestDistSq)
+                        {
+                            Heap.push_back(HeapEntry{ChildDistSq, ChildCode});
+                            std::push_heap(Heap.begin(), Heap.end(), HeapGreater);
+                        }
+                    }
+                    else
+                    {
+                        const std::size_t EntryU = static_cast<std::size_t>(ChildCode);
+                        if(EntryU < Points_.size())
+                        {
+                            const coord_type ActualDistSq = ExactLeafDistSq(Points_[EntryU], Point);
+                            if(ActualDistSq < ClosestDistSq)
+                            {
+                                ClosestDistSq = ActualDistSq;
+                                ClosestIdx = EntryU;
+                            }
+                        }
+                        else
+                        {
+                            const auto &Bucket = OverflowBuckets_[EntryU - Points_.size()];
+                            for(std::uint32_t PtIdx : Bucket)
+                            {
+                                const coord_type ActualDistSq = ExactLeafDistSq(Points_[PtIdx], Point);
+                                if(ActualDistSq < ClosestDistSq)
+                                {
+                                    ClosestDistSq = ActualDistSq;
+                                    ClosestIdx = PtIdx;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Heap.clear();
+            return ClosestIdx;
         }
 
     private:
@@ -582,13 +657,14 @@ namespace MadVoro
                 return;
             }
 
-            Stack_.clear();
-            Stack_.push_back(~std::int32_t{0});
+            auto &Stack = SearchStack();
+            Stack.clear();
+            Stack.push_back(~std::int32_t{0});
 
-            while(!Stack_.empty() && Out.size() < N)
+            while(!Stack.empty() && Out.size() < N)
             {
-                const std::int32_t Code = Stack_.back();
-                Stack_.pop_back();
+                const std::int32_t Code = Stack.back();
+                Stack.pop_back();
 
                 if(Code >= 0)
                 {
@@ -629,7 +705,7 @@ namespace MadVoro
                             if(SphereIntersectsBox(Nodes_[static_cast<std::size_t>(~ChildCode)],
                                                    Center, RadiusSqTol))
                             {
-                                Stack_.push_back(ChildCode);
+                                Stack.push_back(ChildCode);
                             }
                         }
                         else
@@ -640,19 +716,19 @@ namespace MadVoro
                                 if(!IsIgnored(EntryU) &&
                                    SphereIntersectsPoint(Points_[EntryU], Center, RadiusSqTol))
                                 {
-                                    Stack_.push_back(ChildCode);
+                                    Stack.push_back(ChildCode);
                                 }
                             }
                             else
                             {
-                                Stack_.push_back(ChildCode);
+                                Stack.push_back(ChildCode);
                             }
                         }
                     }
                 }
             }
 
-            Stack_.clear();
+            Stack.clear();
         }
 
         template <typename IgnorePred>
@@ -677,13 +753,14 @@ namespace MadVoro
             std::size_t ClosestIdx = 0;
             bool Found = false;
 
-            Stack_.clear();
-            Stack_.push_back(~std::int32_t{0});
+            auto &Stack = SearchStack();
+            Stack.clear();
+            Stack.push_back(~std::int32_t{0});
 
-            while(!Stack_.empty())
+            while(!Stack.empty())
             {
-                const std::int32_t Code = Stack_.back();
-                Stack_.pop_back();
+                const std::int32_t Code = Stack.back();
+                Stack.pop_back();
 
                 if(Code >= 0)
                 {
@@ -736,7 +813,7 @@ namespace MadVoro
                             if(Dist < ClosestDist &&
                                SphereIntersectsBox(ChildNode, Center, RadiusSqTol))
                             {
-                                Stack_.push_back(ChildCode);
+                                Stack.push_back(ChildCode);
                             }
                         }
                         else
@@ -751,20 +828,20 @@ namespace MadVoro
                                     if(Dist < ClosestDist &&
                                        SphereIntersectsPoint(Points_[EntryU], Center, RadiusSqTol))
                                     {
-                                        Stack_.push_back(ChildCode);
+                                        Stack.push_back(ChildCode);
                                     }
                                 }
                             }
                             else
                             {
-                                Stack_.push_back(ChildCode);
+                                Stack.push_back(ChildCode);
                             }
                         }
                     }
                 }
             }
 
-            Stack_.clear();
+            Stack.clear();
             if(Found)
             {
                 OutIndex = ClosestIdx;
@@ -773,12 +850,22 @@ namespace MadVoro
             return false;
         }
 
+        static std::vector<std::int32_t> &SearchStack()
+        {
+            thread_local std::vector<std::int32_t> stack;
+            return stack;
+        }
+
+        static std::vector<HeapEntry> &SearchHeap()
+        {
+            thread_local std::vector<HeapEntry> heap;
+            return heap;
+        }
+
         std::vector<PointT> Points_;
         std::vector<FlatOctNode> Nodes_;
         std::vector<std::vector<std::uint32_t>> OverflowBuckets_;
         std::size_t TreeSize_ = 0;
-        mutable std::vector<std::int32_t> Stack_;
-        mutable std::vector<HeapEntry> Heap_;
     };
 }
 
