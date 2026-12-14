@@ -3,6 +3,9 @@
 # REGRESSION_INFO is the source of truth for THUNDER discovery.  Each case
 # directory must contain REGRESSION_INFO and a main source file.
 
+set(MADVORO_REGRESSION_OUTPUT_DIR "" CACHE PATH
+  "Optional directory for built regression executables; defaults to each case's source directory")
+
 set(_madvoro_regression_info_files "")
 file(GLOB _madvoro_regression_info_files CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/cases/*/REGRESSION_INFO")
@@ -73,8 +76,13 @@ foreach(_madvoro_info_file IN LISTS _madvoro_regression_info_files)
     ${_madvoro_regression_include_dirs})
   target_compile_definitions("${_madvoro_case_name}" PRIVATE
     "MADVORO_DATA_DIR=\"${_madvoro_case_dir}\"")
+  if(MADVORO_REGRESSION_OUTPUT_DIR)
+    set(_madvoro_case_output_dir "${MADVORO_REGRESSION_OUTPUT_DIR}")
+  else()
+    set(_madvoro_case_output_dir "${_madvoro_case_dir}")
+  endif()
   set_target_properties("${_madvoro_case_name}" PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${_madvoro_case_dir}")
+    RUNTIME_OUTPUT_DIRECTORY "${_madvoro_case_output_dir}")
 
   if(NOT _madvoro_case_supports_mpi AND MADVORO_WITH_MPI)
     target_compile_options("${_madvoro_case_name}" PRIVATE

@@ -82,6 +82,23 @@ find_package(OpenMP REQUIRED)
 
 # ---------- Optional dependencies ----------
 if(MADVORO_WITH_MPI)
+  # Prefer the MPI wrapper selected by the caller's PATH so FindMPI does not
+  # pick a vendor-specific wrapper (e.g. Intel MPI's mpiicpx) over OpenMPI.
+  if(NOT MPI_CXX_COMPILER)
+    find_program(_madvoro_mpi_cxx_wrapper NAMES mpicxx mpic++ mpiCC)
+    if(_madvoro_mpi_cxx_wrapper)
+      set(MPI_CXX_COMPILER "${_madvoro_mpi_cxx_wrapper}"
+          CACHE FILEPATH "MPI C++ compiler wrapper" FORCE)
+      get_filename_component(_madvoro_mpi_bin_dir
+          "${_madvoro_mpi_cxx_wrapper}" DIRECTORY)
+      find_program(_madvoro_mpi_launcher NAMES mpiexec mpirun
+          HINTS "${_madvoro_mpi_bin_dir}" NO_DEFAULT_PATH)
+      if(_madvoro_mpi_launcher AND NOT MPIEXEC_EXECUTABLE)
+        set(MPIEXEC_EXECUTABLE "${_madvoro_mpi_launcher}"
+            CACHE FILEPATH "MPI launcher matching the selected wrapper" FORCE)
+      endif()
+    endif()
+  endif()
   find_package(MPI 2.0 REQUIRED COMPONENTS CXX)
 endif()
 

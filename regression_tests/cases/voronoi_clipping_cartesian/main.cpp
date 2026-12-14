@@ -68,7 +68,12 @@ std::vector<Vector3D> MakeGrid(std::size_t side, int rank)
             }
         }
     }
+#ifdef MADVORO_WITH_MPI
     return MadVoro::regression_tests::SpreadPointsFromRoot(points, rank);
+#else
+    (void)rank;
+    return points;
+#endif
 }
 
 void Build(VoronoiGrid &grid, const std::vector<Vector3D> &points)

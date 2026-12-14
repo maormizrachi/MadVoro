@@ -20,7 +20,8 @@
       "-S",
       "{project_root}",
       "-B",
-      "{build_dir}"
+      "{build_dir}",
+      "-DMADVORO_REGRESSION_OUTPUT_DIR={build_dir}/cases"
     ],
     "configure_args": [
       "-DMADVORO_BUILD_REGRESSION_TESTS=ON"
@@ -32,7 +33,7 @@
       "-j",
       "{nproc}"
     ],
-    "binary": "{test_dir}/{build_target}"
+    "binary": "{build_dir}/cases/{build_target}"
   },
   "run": {
     "mode": "slurm",
