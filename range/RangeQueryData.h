@@ -67,9 +67,6 @@ inline size_t LoadImageTranslation(const Serializer *serializer, size_t byteOffs
 
 template <typename PointT>
 struct RangeQueryData 
-#ifdef MADVORO_WITH_MPI
-    : public Serializable
-#endif // MADVORO_WITH_MPI
 {
     using coord_type = typename PointT::coord_type;
 
@@ -84,7 +81,7 @@ struct RangeQueryData
     RangeQueryData(): pointIdx(0), center(PointT()), radius(0), imageTranslation(PointT()){};
     
     #ifdef MADVORO_WITH_MPI
-        inline size_t dump(Serializer *serializer) const override
+        inline size_t dump(Serializer *serializer) const
         {
             size_t bytes = 0;
             bytes += serializer->insert(this->pointIdx);
@@ -94,7 +91,7 @@ struct RangeQueryData
             return bytes;
         }
 
-        inline size_t load(const Serializer *serializer, size_t byteOffset) override
+        inline size_t load(const Serializer *serializer, size_t byteOffset)
         {
             size_t bytes = 0;
             bytes += serializer->extract(this->pointIdx, byteOffset);

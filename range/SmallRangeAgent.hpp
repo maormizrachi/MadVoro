@@ -46,7 +46,7 @@ struct SmallRangeQueryData : public RangeQueryData<PointT>
     SmallRangeQueryData(): RangeQueryData<PointT>(), maxPointsToGet(0){};
     
     #ifdef MADVORO_WITH_MPI
-        force_inline size_t dump(Serializer *serializer) const override
+        force_inline size_t dump(Serializer *serializer) const
         {
             size_t bytes = 0;
             bytes += serializer->insert(this->pointIdx);
@@ -57,7 +57,7 @@ struct SmallRangeQueryData : public RangeQueryData<PointT>
             return bytes;
         }
 
-        force_inline size_t load(const Serializer *serializer, std::size_t byteOffset) override
+        force_inline size_t load(const Serializer *serializer, std::size_t byteOffset)
         {
             size_t bytes = 0;
             bytes += serializer->extract(this->pointIdx, byteOffset);

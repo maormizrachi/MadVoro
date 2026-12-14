@@ -10,9 +10,6 @@ namespace MadVoro {
 
 template <typename PointT>
 struct VoronoiPayload
-#ifdef MADVORO_WITH_MPI
-    : public Serializable
-#endif
 {
     using coord_type = typename PointT::coord_type;
 
@@ -23,14 +20,14 @@ struct VoronoiPayload
     VoronoiPayload(coord_type r, const PointT &cm) : radius(r), CM(cm) {}
 
 #ifdef MADVORO_WITH_MPI
-    size_t dump(Serializer *serializer) const override
+    size_t dump(Serializer *serializer) const
     {
         size_t count = serializer->insert(radius);
         count += serializer->insert(CM);
         return count;
     }
 
-    size_t load(const Serializer *serializer, size_t byteOffset) override
+    size_t load(const Serializer *serializer, size_t byteOffset)
     {
         size_t bytes = 0;
         bytes += serializer->extract(radius, byteOffset);
