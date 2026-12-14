@@ -27,6 +27,18 @@ public:
         looser small-area cut */
     FaceStageReport Finish(const RawFaces &raw, const VOLT::vector<std::uint8_t> &looseAreaCut, FlatVoronoi &out);
 
+    //! \brief Frees all internal per-face staging buffers
+    void Release(void)
+    {
+        this->results_ = VOLT::vector<RawFaceResult>();
+        this->sizes_ = VOLT::vector<flat_index_t>();
+        this->cleaned_ = VOLT::vector<flat_index_t>();
+        this->faceIndex_ = VOLT::vector<flat_index_t>();
+        this->vertexIndex_ = VOLT::vector<flat_index_t>();
+        this->areas_ = VOLT::vector<double>();
+        this->cms_ = VOLT::vector<FlatPoint>();
+    }
+
 private:
     VOLT::vector<RawFaceResult> results_;
     VOLT::vector<flat_index_t> sizes_, cleaned_, faceIndex_, vertexIndex_;

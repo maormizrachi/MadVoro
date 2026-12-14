@@ -16,6 +16,7 @@
 #include <MeshDecomposer3D/hilbert/HilbertOrder3D.hpp>
 
 #include "types.hpp"
+#include "VOLT/Host.hpp"
 #include "builder/LocalBuilder.hpp"
 #include "delaunay/Delaunay2D.hpp"
 #include "delaunay/Delaunay3D.hpp"
@@ -273,13 +274,122 @@ public:
         // the bounding points sit between the cells and the ghosts
         raw.gapBegin = this->cellsNum;
         raw.gapSize = BOUNDING_POINTS;
-        // PointTetras' order decides the face numbering
-        this->flatMesh = Geometry::MakeFlatMesh(this->del, this->pointTetras);
         const std::size_t tetrasNum = this->del.tetras_.size();
-        voronoi.ResizeCellsAndTetras(this->cellsNum, tetrasNum);
-
         // a positive R and valid center flag mark a valid cached center
         const bool reuseCenters = this->del.newTetras_.empty() and this->del.changed_tetras_.empty() and this->R.size() >= tetrasNum;
+
+        const bool geometrySerial =
+            VOLT::detail::Effective("madvoro.geometry.circumcenters", false).backend == VOLT::Backend::Serial and
+            VOLT::detail::Effective("madvoro.geometry.faces", false).backend == VOLT::Backend::Serial;
+        if(geometrySerial)
+        {
+            // Zero-copy Backend::Serial path: avoids copying del.tetras_ and pointTetras into FlatMesh,
+            // computes circumcenters in one pass, and builds raw faces in one pass via BuildPointRawFaces.
+            this->flatMesh.tetras = VOLT::vector<Geometry::FlatTetra>();
+            this->flatMesh.pointTetraOffsets = VOLT::vector<Geometry::flat_index_t>();
+            this->flatMesh.pointTetras = VOLT::vector<Geometry::flat_index_t>();
+            this->flatMesh.ownedCount = this->cellsNum;
+            this->flatMesh.points.clear();
+            this->flatMesh.points.resize(this->del.points_.size(), VOLT::uninitialized);
+            Geometry::FlatPoint *flatPoints = this->flatMesh.points.data();
+            for(std::size_t p = 0; p < this->del.points_.size(); ++p)
+            {
+                flatPoints[p] = Geometry::ToFlatPoint(this->del.points_[p]);
+            }
+
+            voronoi.vertices.clear();
+            voronoi.vertices.resize(tetrasNum, VOLT::uninitialized);
+            voronoi.tetraRadius = VOLT::vector<double>();
+            voronoi.tetraStatus = VOLT::vector<Geometry::GeometryStatus>();
+            Geometry::FlatPoint *vertices = voronoi.vertices.data();
+            for(std::size_t i = 0; i < tetrasNum; ++i)
+            {
+                const Tetrahedron &tetra = this->del.tetras_[i];
+                if(tetra.isEmpty or not this->HasCell(tetra))
+                {
+                    vertices[i] = Geometry::FlatPoint{0.0, 0.0, 0.0};
+                    continue;
+                }
+                if(reuseCenters and this->R[i] > 0 and this->del.IsTetraCenterValid(i))
+                {
+                    vertices[i] = Geometry::ToFlatPoint(this->centers[i]);
+                    #ifndef NDEBUG
+                        Geometry::FlatPoint check{0.0, 0.0, 0.0};
+                        double radius = 0;
+                        if(Geometry::Circumcenter(flatPoints[tetra.points[0]], flatPoints[tetra.points[1]], flatPoints[tetra.points[2]], flatPoints[tetra.points[3]], check, radius) == Geometry::GeometryStatus::Ok)
+                        {
+                            assert(check.x == vertices[i].x and check.y == vertices[i].y and check.z == vertices[i].z);
+                        }
+                    #endif // NDEBUG
+                }
+                else
+                {
+                    Geometry::FlatPoint center{0.0, 0.0, 0.0};
+                    double radius = 0;
+                    const Geometry::GeometryStatus status = Geometry::Circumcenter(
+                        flatPoints[tetra.points[0]], flatPoints[tetra.points[1]],
+                        flatPoints[tetra.points[2]], flatPoints[tetra.points[3]], center, radius);
+                    if(status == Geometry::GeometryStatus::Ok)
+                    {
+                        this->centers[i] = PointT(center.x, center.y, center.z);
+                        vertices[i] = center;
+                    }
+                    else
+                    {
+                        this->HiPrecisionCircumcenter(i);
+                        vertices[i] = Geometry::ToFlatPoint(this->centers[i]);
+                    }
+                }
+            }
+
+            struct DirectDelaunayView
+            {
+                const Tetrahedron *tetras;
+                const std::vector<tetra_vec> &pointTetras;
+
+                Geometry::flat_index_t PointTetraCount(Geometry::flat_index_t point) const
+                {
+                    return this->pointTetras[point].size();
+                }
+
+                Geometry::flat_index_t PointTetra(Geometry::flat_index_t point, Geometry::flat_index_t k) const
+                {
+                    return this->pointTetras[point][k];
+                }
+            };
+            const DirectDelaunayView directView{this->del.tetras_.data(), this->pointTetras};
+            this->rawFaces.faceCell.clear();
+            this->rawFaces.faceOther.clear();
+            this->rawFaces.faceVertexOffsets.clear();
+            this->rawFaces.faceVertices.clear();
+            this->rawFaces.faceCell.reserve(this->cellsNum * 9);
+            this->rawFaces.faceOther.reserve(this->cellsNum * 9);
+            this->rawFaces.faceVertexOffsets.reserve(this->cellsNum * 9 + 1);
+            this->rawFaces.faceVertices.reserve(this->cellsNum * 54);
+            Geometry::RawFacePushSink sink{this->rawFaces.faceCell, this->rawFaces.faceOther, this->rawFaces.faceVertexOffsets, this->rawFaces.faceVertices};
+            Geometry::SizedFaceScratch &scratch = Geometry::ThreadFaceScratch();
+            const bool hasOrder = this->order.size() == this->cellsNum;
+            for(std::size_t i = 0; i < this->cellsNum; ++i)
+            {
+                const Geometry::flat_index_t p = hasOrder ? this->order[i] : i;
+                const Geometry::flat_index_t ntet = directView.PointTetraCount(p);
+                const Geometry::FaceBuildResult res = Geometry::BuildPointRawFaces(p, directView, scratch.View(ntet + 2, 3 * ntet + 3), sink);
+                if(res.error != Geometry::FaceBuildError::None)
+                {
+                    Geometry::FaceBuildReport report;
+                    report.result = res;
+                    report.point = p;
+                    this->ThrowFaceError(report);
+                }
+            }
+            this->rawFaces.faceVertexOffsets.push_back(this->rawFaces.faceVertices.size());
+            return;
+        }
+
+        // PointTetras' order decides the face numbering
+        this->flatMesh = Geometry::MakeFlatMesh(this->del, this->pointTetras);
+        voronoi.ResizeCellsAndTetras(this->cellsNum, tetrasNum);
+
         VOLT::vector<std::uint8_t> computeCenter(tetrasNum, 0);
         {
             VOLT::vector<std::uint8_t> &compute = computeCenter;
@@ -363,12 +473,29 @@ public:
         this->flatMesh = Geometry::FlatMesh();
         this->vertexStore = Geometry::FlatVoronoi();
         this->rawFaces.Release();
+        this->planeRequiredFaces_ = VOLT::vector<std::uint8_t>();
         this->del.ReleaseMemory();
     }
 
-    //! \brief The mesh the last Finish built the cells from
+    void ReleaseScratch(void) override
+    {
+        this->vertexStore = Geometry::FlatVoronoi();
+        this->rawFaces.Release();
+        this->planeRequiredFaces_ = VOLT::vector<std::uint8_t>();
+    }
+
+    void ReleaseFlatMesh(void) override
+    {
+        this->flatMesh = Geometry::FlatMesh();
+    }
+
+    //! \brief The mesh the last Finish built the cells from (materialized lazily if built on Serial)
     const Geometry::FlatMesh &GetFlatMesh(void) const
     {
+        if(this->flatMesh.tetras.empty() and not this->del.tetras_.empty())
+        {
+            this->flatMesh = Geometry::MakeFlatMesh(this->del, this->pointTetras);
+        }
         return this->flatMesh;
     }
 
@@ -927,7 +1054,7 @@ private:
     std::vector<double> R; // each tetrahedron's circumradius (negative: not computed)
     std::vector<PointT> centers; // each tetrahedron's circumcenter
     bool changed = false; // points were added since the tetrahedra lists were updated
-    Geometry::FlatMesh flatMesh;
+    mutable Geometry::FlatMesh flatMesh;
     Geometry::FlatVoronoi vertexStore; // the last Finish's vertices (the circumcenters), which its raw faces refer to
     Geometry::RawFaceArrays rawFaces; // the last Finish's
     Delaunay2D<PointT> plane_; // the in-plane triangulation of a plane build (SetPlaneMesh)

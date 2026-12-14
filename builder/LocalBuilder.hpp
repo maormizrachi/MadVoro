@@ -66,6 +66,16 @@ public:
 
     virtual void ReleaseMemory(void) = 0;
 
+    //! \brief Releases temporary Finish() staging buffers (raw faces / vertices) once the face stage has consumed them
+    virtual void ReleaseScratch(void)
+    {
+    }
+
+    //! \brief Releases the cached flat mesh representation when no downstream backend comparison needs it
+    virtual void ReleaseFlatMesh(void)
+    {
+    }
+
     virtual PlaneFaceStats GetPlaneFaceStats(void) const
     {
         return PlaneFaceStats();

@@ -676,6 +676,8 @@ private:
         Geometry::RawFaces raw;
         part.builder->Finish(raw);
         const Geometry::FaceStageReport report = part.stage.Finish(raw, looseAreaCut, part.voronoi);
+        part.stage.Release();
+        part.builder->ReleaseScratch();
         if(report.Failed())
         {
             if(report.result == Geometry::RawFaceResult::RequiredFaceDropped)
@@ -785,6 +787,12 @@ private:
         for(std::size_t p = 0; p < pointsNum; ++p)
         {
             out.CM[meshIndex(p)] = part.CM[p];
+        }
+        ContainerOps::release_container_memory(part.CM);
+        if(VOLT::detail::Effective("madvoro.geometry", false).backend == VOLT::Backend::Serial)
+        {
+            part.voronoi = Geometry::FlatVoronoi();
+            part.builder->ReleaseFlatMesh();
         }
     }
 
@@ -1076,6 +1084,11 @@ private:
         {
             part.search.reset();
             part.finder.reset();
+            part.stage.Release();
+            part.voronoi = Geometry::FlatVoronoi();
+            part.builder->ReleaseScratch();
+            part.builder->ReleaseFlatMesh();
+            ContainerOps::release_container_memory(part.CM);
         }
         lap();
         out.stageSeconds[6] = phases[phases.size() - 2] + phases.back();

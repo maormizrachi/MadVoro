@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -100,6 +101,105 @@ FaceStageReport FaceStage::Finish(const RawFaces &raw, const VOLT::vector<std::u
     out.ResizeCellsAndTetras(cellCount, raw.vertices->size());
     out.vertices = *raw.vertices;
     out.cellOrder.assign(raw.order->begin(), raw.order->end());
+
+    // Single-pass zero-scratch Backend::Serial path: bit-exact with the multi-pass VOLT::Stage path
+    if(VOLT::detail::Effective("madvoro.geometry.faces", false).backend == VOLT::Backend::Serial)
+    {
+        this->Release();
+        const RawFacesView hostView = face_stage_detail::MakeView(raw, [](const auto &values) { return values.data(); });
+        const std::uint8_t *hostLoose = looseAreaCut.data();
+        const VOLT::vector<std::uint8_t> *required = raw.requiredFaces;
+
+        out.faceNeighbor0.clear();
+        out.faceNeighbor1.clear();
+        out.faceArea.clear();
+        out.faceCM.clear();
+        out.faceVertexOffsets.clear();
+        out.faceVertices.clear();
+        out.faceNeighbor0.reserve(faceCount);
+        out.faceNeighbor1.reserve(faceCount);
+        out.faceArea.reserve(faceCount);
+        out.faceCM.reserve(faceCount);
+        out.faceVertexOffsets.reserve(faceCount + 1);
+        out.faceVertices.reserve(rawVertexCount);
+        out.cellFaceOffsets.assign(cellCount + 1, 0);
+        flat_index_t *cellOffsets = out.cellFaceOffsets.data();
+
+        SizedFaceScratch &scratch = ThreadFaceScratch();
+        std::vector<flat_index_t> faceBuf(64);
+        std::size_t droppedCount = 0;
+
+        for(flat_index_t f = 0; f < faceCount; ++f)
+        {
+            const flat_index_t loopSize = hostView.faceVertexOffsets[f + 1] - hostView.faceVertexOffsets[f];
+            if(loopSize > faceBuf.size())
+            {
+                faceBuf.resize(loopSize);
+            }
+            flat_index_t faceSize = 0;
+            double area = 0.0;
+            FlatPoint cm{0.0, 0.0, 0.0};
+            const RawFaceResult res = FinishRawFace(hostView, f, hostLoose, scratch.View(loopSize, 0), faceBuf.data(), faceSize, area, cm);
+            if(res == RawFaceResult::Dropped)
+            {
+                if(required != nullptr and f < required->size() and (*required)[f] != 0)
+                {
+                    return FaceStageReport{RawFaceResult::RequiredFaceDropped, hostView.faceCell[f], hostView.faceOther[f], droppedCount};
+                }
+                ++droppedCount;
+                continue;
+            }
+            if(res != RawFaceResult::Kept)
+            {
+                return FaceStageReport{res, hostView.faceCell[f], hostView.faceOther[f], droppedCount};
+            }
+            const flat_index_t n0 = hostView.faceCell[f];
+            const flat_index_t n1 = face_stage_detail::OutputIndex(hostView, hostView.faceOther[f]);
+            out.faceNeighbor0.push_back(n0);
+            out.faceNeighbor1.push_back(n1);
+            out.faceArea.push_back(area);
+            out.faceCM.push_back(cm);
+            const flat_index_t oldVerts = out.faceVertices.size();
+            out.faceVertexOffsets.push_back(oldVerts);
+            out.faceVertices.resize(oldVerts + faceSize, VOLT::uninitialized);
+            std::memcpy(out.faceVertices.data() + oldVerts, faceBuf.data(), faceSize * sizeof(flat_index_t));
+            ++cellOffsets[n0 + 1];
+            if(n1 < cellCount)
+            {
+                ++cellOffsets[n1 + 1];
+            }
+        }
+        out.faceVertexOffsets.push_back(out.faceVertices.size());
+
+        for(flat_index_t c = 0; c < cellCount; ++c)
+        {
+            cellOffsets[c + 1] += cellOffsets[c];
+        }
+        const flat_index_t totalCellFaces = cellOffsets[cellCount];
+        out.cellFaces.clear();
+        out.cellFaces.resize(totalCellFaces, VOLT::uninitialized);
+        std::vector<flat_index_t> cursor(cellOffsets, cellOffsets + cellCount);
+        flat_index_t *cellFaces = out.cellFaces.data();
+        const flat_index_t keptCount = out.FaceCount();
+        const flat_index_t *neighbor0 = out.faceNeighbor0.data();
+        const flat_index_t *neighbor1 = out.faceNeighbor1.data();
+        // Increasing f guarantees each cell's face list is already in strictly increasing face order (no sort needed)
+        for(flat_index_t f = 0; f < keptCount; ++f)
+        {
+            const flat_index_t n0 = neighbor0[f];
+            const flat_index_t n1 = neighbor1[f];
+            cellFaces[cursor[n0]++] = f;
+            if(n1 < cellCount)
+            {
+                cellFaces[cursor[n1]++] = f;
+            }
+        }
+
+        ComputeCellMoments(*raw.points, out);
+        FaceStageReport done;
+        done.droppedFaces = droppedCount;
+        return done;
+    }
 
     // Each face cleaned into its raw slot of `cleaned_`
     VOLT::Stage stage("madvoro.geometry.faces");
@@ -241,6 +341,30 @@ void ComputeCellMoments(const VOLT::vector<FlatPoint> &points, FlatVoronoi &out)
     out.cellCM.resize(cells, VOLT::uninitialized);
     out.cellStatus.clear();
     out.cellStatus.resize(cells, VOLT::uninitialized);
+    if(VOLT::detail::Effective("madvoro.geometry.moments", false).backend == VOLT::Backend::Serial)
+    {
+        const ConstFlatVoronoiView view = std::as_const(out).View();
+        const FlatPoint *generators = points.data();
+        const flat_index_t *order = ordered ? out.cellOrder.data() : nullptr;
+        double *volume = out.cellVolume.data();
+        FlatPoint *cm = out.cellCM.data();
+        GeometryStatus *status = out.cellStatus.data();
+        const auto exactVolume = [](const FlatPoint &p0, const FlatPoint &p1, const FlatPoint &p2, const FlatPoint &p3, double &tetraVolume) {
+            tetraVolume = std::abs(orient3d(std::array<FlatPoint, 4>{{p0, p1, p2, p3}})) / 6.0;
+            return GeometryStatus::Ok;
+        };
+        for(flat_index_t i = 0; i < cells; ++i)
+        {
+            const flat_index_t c = ordered ? order[i] : i;
+            GeometryStatus st = CellMoments(c, generators[c], view, CertifiedTetraVolume{}, volume[c], cm[c]);
+            if(st == GeometryStatus::NeedsHost)
+            {
+                st = CellMoments(c, generators[c], view, exactVolume, volume[c], cm[c]);
+            }
+            status[c] = st;
+        }
+        return;
+    }
     {
         VOLT::Stage stage("madvoro.geometry.moments");
         const auto generators = stage.Read(points);

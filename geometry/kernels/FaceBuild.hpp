@@ -2,6 +2,7 @@
 #define MADVORO_GEOMETRY_KERNELS_FACE_BUILD_HPP
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "../FlatMesh.hpp"
@@ -130,7 +131,8 @@ namespace face_detail
     }
 
     //! \brief The next tetrahedron of the ring around edge (N0, N1), or false when there is none.
-    VOLT_INLINE_FUNCTION bool NextLoopTetra(const FlatTetra &tetra, flat_index_t lastTetra, flat_index_t N0, flat_index_t N1, flat_index_t &next)
+    template<typename TetraT>
+    VOLT_INLINE_FUNCTION bool NextLoopTetra(const TetraT &tetra, flat_index_t lastTetra, flat_index_t N0, flat_index_t N1, flat_index_t &next)
     {
         int i = 0;
         for(; i < 4; i++)
@@ -402,10 +404,29 @@ struct RawFaceFillSink
     }
 };
 
+//! \brief Single-pass host sink for raw faces on Backend::Serial
+struct RawFacePushSink
+{
+    VOLT::vector<flat_index_t> &faceCell;
+    VOLT::vector<flat_index_t> &faceOther;
+    VOLT::vector<flat_index_t> &faceVertexOffsets;
+    VOLT::vector<flat_index_t> &faceVertices;
+
+    void Add(flat_index_t cell, flat_index_t other, const flat_index_t *loop, flat_index_t vertexCount)
+    {
+        this->faceCell.push_back(cell);
+        this->faceOther.push_back(other);
+        const flat_index_t oldSize = this->faceVertices.size();
+        this->faceVertexOffsets.push_back(oldSize);
+        this->faceVertices.resize(oldSize + vertexCount, VOLT::uninitialized);
+        std::memcpy(this->faceVertices.data() + oldSize, loop, vertexCount * sizeof(flat_index_t));
+    }
+};
+
 //! \brief A point's raw faces: with each neighbor of larger index, the ring of tetrahedra around their edge (from the first of the point's tetrahedra that has it)
 VOLT_HOST_DEVICE_TEMPLATE
-template<typename Sink>
-VOLT_INLINE_FUNCTION FaceBuildResult BuildPointRawFaces(flat_index_t point, const FlatMeshView &mesh, const FaceScratch &s, Sink &sink)
+template<typename MeshViewT, typename Sink>
+VOLT_INLINE_FUNCTION FaceBuildResult BuildPointRawFaces(flat_index_t point, const MeshViewT &mesh, const FaceScratch &s, Sink &sink)
 {
     FaceBuildResult result;
     flat_index_t seenCount = 0;
@@ -423,7 +444,11 @@ VOLT_INLINE_FUNCTION FaceBuildResult BuildPointRawFaces(flat_index_t point, cons
             bool seen = false;
             for(flat_index_t a = 0; a < seenCount; ++a)
             {
-                seen = seen or (s.accepted[a] == other);
+                if(s.accepted[a] == other)
+                {
+                    seen = true;
+                    break;
+                }
             }
             if(seen)
             {

@@ -20,6 +20,22 @@ namespace geometry_detail
 
 void ComputeCircumcenters(const FlatMesh &mesh, const VOLT::vector<std::uint8_t> &compute, FlatVoronoi &out)
 {
+    if(VOLT::detail::Effective("madvoro.geometry.circumcenters", false).backend == VOLT::Backend::Serial)
+    {
+        const FlatMeshView meshView = mesh.View();
+        const std::uint8_t *mask = compute.data();
+        const std::size_t n = compute.size();
+        FlatVoronoiView view;
+        view.vertices = out.vertices.data();
+        view.tetraRadius = out.tetraRadius.data();
+        view.tetraStatus = out.tetraStatus.data();
+        for(std::size_t t = 0; t < n; ++t)
+        {
+            if(mask[t] != 0)
+                CircumcenterOfTetra(t, meshView, view);
+        }
+        return;
+    }
     VOLT::Stage stage("madvoro.geometry.circumcenters");
     const FlatMeshView meshView = mesh.View(stage);
     const auto mask = stage.Read(compute);
@@ -44,6 +60,31 @@ FaceBuildReport BuildRawFaces(const FlatMesh &mesh, const std::vector<flat_index
     if(pointCount == 0)
     {
         raw.faceVertexOffsets.assign(1, 0);
+        return FaceBuildReport();
+    }
+    if(VOLT::detail::Effective("madvoro.geometry.faces", false).backend == VOLT::Backend::Serial)
+    {
+        const FlatMeshView hostMesh = mesh.View();
+        raw.faceCell.reserve(pointCount * 9);
+        raw.faceOther.reserve(pointCount * 9);
+        raw.faceVertexOffsets.reserve(pointCount * 9 + 1);
+        raw.faceVertices.reserve(pointCount * 54);
+        RawFacePushSink sink{raw.faceCell, raw.faceOther, raw.faceVertexOffsets, raw.faceVertices};
+        SizedFaceScratch &scratch = ThreadFaceScratch();
+        for(flat_index_t i = 0; i < pointCount; ++i)
+        {
+            const flat_index_t p = order[i];
+            const flat_index_t ntet = hostMesh.PointTetraCount(p);
+            const FaceBuildResult res = BuildPointRawFaces(p, hostMesh, scratch.View(ntet + 2, 3 * ntet + 3), sink);
+            if(res.error != FaceBuildError::None)
+            {
+                FaceBuildReport report;
+                report.result = res;
+                report.point = p;
+                return report;
+            }
+        }
+        raw.faceVertexOffsets.push_back(raw.faceVertices.size());
         return FaceBuildReport();
     }
     VOLT::Stage stage("madvoro.geometry.faces");
