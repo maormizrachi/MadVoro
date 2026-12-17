@@ -426,7 +426,7 @@ private:
                     {
                         continue;
                     }
-                    entry.owners.emplace(_rank, tree->getClosestFurthestPointOfRank(entry.point, _rank, this->leafEvaluations));
+                    entry.owners.emplace(_rank, tree->getClosestLeafBoundsOfRank(entry.point, _rank, this->leafEvaluations));
                     ++this->ownerEvaluations;
                 }
                 if(this->timing)
@@ -435,13 +435,18 @@ private:
                 }
             }
 
-            // The selection of the closest ranks: the nearest non-self rank sets the threshold (its furthest distance),
-            // and every intersecting rank whose closest distance is within it is asked. `pairOf(rank)` returns the
-            // (closest, furthest) squared distances of a rank in `intersectingRanks`.
+            // The selection of the closest ranks: each non-self intersecting rank supplies
+            // (closestDist, upperBound) squared-distance bounds to its closest point (for DistributedOctTree,
+            // upperBound = min_L furthestDist(point, L) across the rank's non-empty leaves, staying tight even
+            // under multi-segment Hilbert partitions). Every intersecting rank whose closestDist is within the
+            // tightest non-self upper bound is asked on round 1; any pruned rank is verified on the next round
+            // via lastBatchPruned_.
             template<typename PairOf>
             inline typename EnvironmentAgent<PointT>::RanksSet selectCloseRanks(const BigRangeQueryData<PointT> &query, const typename EnvironmentAgent<PointT>::RanksSet &intersectingRanks, const PairOf &pairOf) const
             {
-                coord_type minDist = std::numeric_limits<coord_type>::max();
+                const coord_type maxVal = std::numeric_limits<coord_type>::max();
+                coord_type minDist = maxVal;
+                coord_type closestDistThreshold = maxVal;
                 int minDistRank = std::numeric_limits<int>::max();
                 for(const int &_rank : intersectingRanks)
                 {
@@ -449,10 +454,15 @@ private:
                     {
                         continue;
                     }
-                    if(pairOf(_rank).first < minDist)
+                    const std::pair<coord_type, coord_type> &bounds = pairOf(_rank);
+                    if(bounds.first < minDist)
                     {
-                        minDist = pairOf(_rank).first;
+                        minDist = bounds.first;
                         minDistRank = _rank;
+                    }
+                    if(bounds.second >= bounds.first && bounds.second < closestDistThreshold)
+                    {
+                        closestDistThreshold = bounds.second;
                     }
                 }
                 if(minDistRank >= this->size)
@@ -464,19 +474,29 @@ private:
                     eo.addEntry("Distances", this->describePairs(intersectingRanks, pairOf));
                     throw eo;
                 }
-                coord_type closestDistThreshold = pairOf(minDistRank).second;
+                if(closestDistThreshold == maxVal)
+                {
+                    closestDistThreshold = pairOf(minDistRank).second;
+                }
 
                 constexpr coord_type eps = static_cast<coord_type>(1e-12);
+                const coord_type thresholdWithEps =
+                    (closestDistThreshold <= coord_type(0))
+                    ? closestDistThreshold
+                    : ((closestDistThreshold < maxVal / (coord_type(1) + eps))
+                       ? (closestDistThreshold * (coord_type(1) + eps))
+                       : maxVal);
                 typename EnvironmentAgent<PointT>::RanksSet result;
                 for(const int &_rank : intersectingRanks)
                 {
-                    if(pairOf(_rank).first <= (closestDistThreshold * (1 + eps)))
+                    if(pairOf(_rank).first <= thresholdWithEps)
                     {
                         result.insert(_rank);
                     }
                 }
 
-                if(result.size() <= 1)
+                const bool hasSelfInResult = (result.find(this->rank) != result.end());
+                if(result.empty() || (hasSelfInResult && result.size() <= 1))
                 {
                     MadVoro::Exception::MadVoroException eo("In BigRangeTalkAgent, should not reach here, since `result` must contain at least one additional rank");
                     eo.addEntry("Query", query);
