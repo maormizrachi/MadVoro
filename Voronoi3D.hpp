@@ -1668,8 +1668,38 @@ void Voronoi3D<PointT>::PreparePoints(const std::vector<PointT> &points, const s
         eo.addEntry("Points size", points.size());
         throw eo;
     }
-    size_t originalPointsNum = this->allMyPoints.size();
-    size_t newPointsNum = points.size();
+    const size_t originalPointsNum = this->allMyPoints.size();
+    const size_t newPointsNum = points.size();
+    const size_t radiusesSize = this->radiuses.size();
+
+    if(newPointsNum == 0 || originalPointsNum == 0 || radiusesSize == 0)
+    {
+        this->radiuses.assign(newPointsNum, RADIUS_UNINITIALIZED);
+        return;
+    }
+
+    // Fast path when every point maps to a known pre-existing index: gather radii directly
+    // and skip building oldPoints + OctTree<IVec>.
+    std::vector<double> newRadiuses(newPointsNum);
+    bool allKnown = true;
+    for(size_t i = 0; i < newPointsNum; i++)
+    {
+        const size_t matchingPointIdx = mask[i];
+        if(matchingPointIdx < originalPointsNum)
+        {
+            newRadiuses[i] = (matchingPointIdx < radiusesSize) ? this->radiuses[matchingPointIdx] : RADIUS_UNINITIALIZED;
+        }
+        else
+        {
+            allKnown = false;
+            break;
+        }
+    }
+    if(allKnown)
+    {
+        this->radiuses = std::move(newRadiuses);
+        return;
+    }
 
     std::vector<IVec> oldPoints;
     for(size_t i = 0; i < newPointsNum; i++)
@@ -1682,11 +1712,9 @@ void Voronoi3D<PointT>::PreparePoints(const std::vector<PointT> &points, const s
         }
     }
 
-    std::vector<double> newRadiuses(newPointsNum, RADIUS_UNINITIALIZED);
     if(!oldPoints.empty())
     {
         OctTree<IVec> oldPointsTree(this->ll_, this->ur_, oldPoints);
-        newRadiuses = std::vector<double>(newPointsNum);
         for(size_t i = 0; i < newPointsNum; i++)
         {
             size_t matchingPointIdx = mask[i];
@@ -1698,7 +1726,7 @@ void Voronoi3D<PointT>::PreparePoints(const std::vector<PointT> &points, const s
                 if(newPointsNum > 1)
                 {
                     size_t closestPointIdx = oldPointsTree.closestPoint(points[i]).getIndex();
-                    radius = this->radiuses.at(closestPointIdx);
+                    radius = (closestPointIdx < radiusesSize) ? this->radiuses[closestPointIdx] : RADIUS_UNINITIALIZED;
                 }
                 else
                     radius = abs(this->ll_ - this->ur_);
@@ -1706,10 +1734,14 @@ void Voronoi3D<PointT>::PreparePoints(const std::vector<PointT> &points, const s
             else
             {
                 // old point, copy the radius
-                radius = this->radiuses[matchingPointIdx];
+                radius = (matchingPointIdx < radiusesSize) ? this->radiuses[matchingPointIdx] : RADIUS_UNINITIALIZED;
             }
             newRadiuses[i] = radius;
         }
+    }
+    else
+    {
+        std::fill(newRadiuses.begin(), newRadiuses.end(), RADIUS_UNINITIALIZED);
     }
     // copy the radiuses into the radiuses array
     this->radiuses = std::move(newRadiuses);

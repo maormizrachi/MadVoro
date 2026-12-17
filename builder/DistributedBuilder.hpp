@@ -157,7 +157,10 @@ public:
         #ifdef MADVORO_WITH_MPI
             if(request != nullptr)
             {
+                const auto ghostTablesStart = std::chrono::high_resolution_clock::now();
                 this->GhostTables(carriedReceivedProcs, carriedReceivedPoints, out);
+                this->PruneGhostTables(cells, out);
+                out.stageSeconds[6] += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - ghostTablesStart).count();
                 if(this->exchange)
                 {
                     out.routingLeaves = this->exchange->GetBigAgent().GetTalkAgent().GetIndexedLeafCount();
@@ -607,6 +610,345 @@ private:
             {
                 std::vector<std::size_t> &points = out.duplicatedPoints[rankIndex(sentTo[k])];
                 points.insert(points.end(), sentPoints[k].begin(), sentPoints[k].end());
+            }
+        }
+
+        // Prunes non-Voronoi ghosts from (duplicatedProcs, duplicatedPoints, ghostIndices) and compacts
+        // out.points / out.CM / out.faceNeighbors / out.ghostRankIndex / out.ghostIndices.
+        // Uses one symmetric 1-bit-per-ghost non-blocking exchange over existing peers (known byte sizes on
+        // both sides: zero count handshake, zero barrier, exact communicator this->exchangeComm).
+        // A directed ghost (peer -> me) is kept iff either:
+        //   (a) the ghost mesh index appears in out.faceNeighbors (true Voronoi face-neighbor on this rank), OR
+        //   (b) its owning cell on the peer shares a Voronoi face with a ghost from this rank
+        //       (preserves paired lookup symmetry for AMR3D / ExchangeFaces across degenerate face cleanup).
+        void PruneGhostTables(const std::vector<std::size_t> &cells, DistributedBuild<PointT> &out) const
+        {
+            constexpr int GHOST_PRUNE_TAG = 1107;
+            const std::size_t cellsNum = cells.size();
+            const std::size_t totalPoints = out.points.size();
+            const std::size_t ghostStart = cellsNum + BOUNDING_POINTS;
+
+            // 1. Mark every mesh point that is an actual Voronoi face-neighbor of a built cell.
+            std::vector<std::uint8_t> isFaceNeighbor(totalPoints, 0);
+            for(const auto &[n0, n1] : out.faceNeighbors)
+            {
+                if(n0 < totalPoints)
+                {
+                    isFaceNeighbor[n0] = 1;
+                }
+                if(n1 < totalPoints)
+                {
+                    isFaceNeighbor[n1] = 1;
+                }
+            }
+
+            std::vector<std::uint8_t> keepMeshPoint(totalPoints, 0);
+            const std::size_t keepPrefix = std::min(ghostStart, totalPoints);
+            for(std::size_t p = 0; p < keepPrefix; ++p)
+            {
+                keepMeshPoint[p] = 1;
+            }
+            for(std::size_t p = keepPrefix; p < totalPoints; ++p)
+            {
+                keepMeshPoint[p] = isFaceNeighbor[p];
+            }
+
+            const std::size_t peerCount = out.duplicatedProcs.size();
+            if(peerCount > 0)
+            {
+                int myRank = 0;
+                MPI_Comm_rank(this->exchangeComm, &myRank);
+
+                // Map each remote ghost mesh index -> its peer slot in out.duplicatedProcs.
+                std::vector<std::int32_t> meshPointPeer(totalPoints, -1);
+                for(std::size_t p = 0; p < peerCount; ++p)
+                {
+                    for(const std::size_t g : out.ghostIndices[p])
+                    {
+                        if(g < totalPoints)
+                        {
+                            meshPointPeer[g] = static_cast<std::int32_t>(p);
+                        }
+                    }
+                }
+
+                // Collect local built cells (in all-point indices) that share a Voronoi face with each peer.
+                std::vector<std::vector<std::size_t>> borderCellsByPeer(peerCount);
+                for(const auto &[n0, n1] : out.faceNeighbors)
+                {
+                    if(n0 < cellsNum && n1 >= ghostStart && n1 < totalPoints)
+                    {
+                        const std::int32_t peer = meshPointPeer[n1];
+                        if(peer >= 0)
+                        {
+                            borderCellsByPeer[static_cast<std::size_t>(peer)].push_back(cells[n0]);
+                        }
+                    }
+                    else if(n1 < cellsNum && n0 >= ghostStart && n0 < totalPoints)
+                    {
+                        const std::int32_t peer = meshPointPeer[n0];
+                        if(peer >= 0)
+                        {
+                            borderCellsByPeer[static_cast<std::size_t>(peer)].push_back(cells[n1]);
+                        }
+                    }
+                }
+                for(std::size_t p = 0; p < peerCount; ++p)
+                {
+                    std::vector<std::size_t> &bc = borderCellsByPeer[p];
+                    if(bc.size() > 1)
+                    {
+                        std::sort(bc.begin(), bc.end());
+                        bc.erase(std::unique(bc.begin(), bc.end()), bc.end());
+                    }
+                }
+
+                // Pack 1-bit-per-entry keep flags into ONE flat send buffer and ONE flat recv buffer.
+                // Per peer p:
+                //   send: [usedOnMe (recvFlagBytes[p]), bordersPeerOnMe (sentFlagBytes[p])]
+                //   recv: [usedOnPeer (sentFlagBytes[p]), bordersMeOnPeer (recvFlagBytes[p])]
+                // Both ranks compute the exact same byte count (recvFlagBytes + sentFlagBytes) for every pair.
+                std::vector<std::size_t> recvFlagBytes(peerCount, 0);
+                std::vector<std::size_t> sentFlagBytes(peerCount, 0);
+                std::vector<std::size_t> peerOffsets(peerCount + 1, 0);
+                for(std::size_t p = 0; p < peerCount; ++p)
+                {
+                    recvFlagBytes[p] = (out.ghostIndices[p].size() + 7) >> 3;
+                    sentFlagBytes[p] = (out.duplicatedPoints[p].size() + 7) >> 3;
+                    peerOffsets[p + 1] = peerOffsets[p] + recvFlagBytes[p] + sentFlagBytes[p];
+                }
+                const std::size_t totalBytes = peerOffsets[peerCount];
+                std::vector<std::uint8_t> sendBuf(totalBytes, 0);
+                std::vector<std::uint8_t> recvBuf(totalBytes, 0);
+
+                for(std::size_t p = 0; p < peerCount; ++p)
+                {
+                    const std::size_t base = peerOffsets[p];
+                    const std::vector<std::size_t> &ghosts = out.ghostIndices[p];
+                    for(std::size_t j = 0; j < ghosts.size(); ++j)
+                    {
+                        const std::size_t g = ghosts[j];
+                        if(g < totalPoints && isFaceNeighbor[g] != 0)
+                        {
+                            sendBuf[base + (j >> 3)] |= static_cast<std::uint8_t>(1u << (j & 7u));
+                        }
+                    }
+                    const std::size_t sentBase = base + recvFlagBytes[p];
+                    const std::vector<std::size_t> &sentPts = out.duplicatedPoints[p];
+                    const std::vector<std::size_t> &bc = borderCellsByPeer[p];
+                    if(not bc.empty())
+                    {
+                        for(std::size_t j = 0; j < sentPts.size(); ++j)
+                        {
+                            if(std::binary_search(bc.begin(), bc.end(), sentPts[j]))
+                            {
+                                sendBuf[sentBase + (j >> 3)] |= static_cast<std::uint8_t>(1u << (j & 7u));
+                            }
+                        }
+                    }
+                }
+
+                // Single non-blocking exchange over existing peers (known byte lengths, cyclic send stagger).
+                static constexpr std::size_t CHUNK_MAX = static_cast<std::size_t>(std::numeric_limits<int>::max());
+                std::vector<MPI_Request> requests;
+                requests.reserve(2 * peerCount);
+                for(std::size_t p = 0; p < peerCount; ++p)
+                {
+                    const std::size_t bytes = peerOffsets[p + 1] - peerOffsets[p];
+                    if(bytes == 0)
+                    {
+                        continue;
+                    }
+                    const int peerRank = out.duplicatedProcs[p];
+                    if(peerRank == myRank)
+                    {
+                        std::copy(sendBuf.begin() + static_cast<std::ptrdiff_t>(peerOffsets[p]),
+                                  sendBuf.begin() + static_cast<std::ptrdiff_t>(peerOffsets[p + 1]),
+                                  recvBuf.begin() + static_cast<std::ptrdiff_t>(peerOffsets[p]));
+                        continue;
+                    }
+                    std::size_t offset = peerOffsets[p];
+                    std::size_t rem = bytes;
+                    while(rem > 0)
+                    {
+                        const int chunk = static_cast<int>(std::min(rem, CHUNK_MAX));
+                        MPI_Request req;
+                        MPI_Irecv(recvBuf.data() + offset, chunk, MPI_BYTE, peerRank, GHOST_PRUNE_TAG, this->exchangeComm, &req);
+                        requests.push_back(req);
+                        offset += static_cast<std::size_t>(chunk);
+                        rem -= static_cast<std::size_t>(chunk);
+                    }
+                }
+                const std::size_t startPeer = static_cast<std::size_t>(myRank) % peerCount;
+                for(std::size_t k = 0; k < peerCount; ++k)
+                {
+                    const std::size_t p = (startPeer + k) % peerCount;
+                    const std::size_t bytes = peerOffsets[p + 1] - peerOffsets[p];
+                    const int peerRank = out.duplicatedProcs[p];
+                    if(bytes == 0 || peerRank == myRank)
+                    {
+                        continue;
+                    }
+                    std::size_t offset = peerOffsets[p];
+                    std::size_t rem = bytes;
+                    while(rem > 0)
+                    {
+                        const int chunk = static_cast<int>(std::min(rem, CHUNK_MAX));
+                        MPI_Request req;
+                        MPI_Isend(sendBuf.data() + offset, chunk, MPI_BYTE, peerRank, GHOST_PRUNE_TAG, this->exchangeComm, &req);
+                        requests.push_back(req);
+                        offset += static_cast<std::size_t>(chunk);
+                        rem -= static_cast<std::size_t>(chunk);
+                    }
+                }
+                if(not requests.empty())
+                {
+                    if(requests.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+                    {
+                        throw MadVoro::Exception::MadVoroException("DistributedBuilder::PruneGhostTables: MPI request count overflow");
+                    }
+                    MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
+                }
+
+                // Filter out.duplicatedProcs / out.duplicatedPoints / out.ghostIndices symmetrically.
+                std::size_t writePeer = 0;
+                for(std::size_t p = 0; p < peerCount; ++p)
+                {
+                    const std::size_t base = peerOffsets[p];
+                    const std::size_t myUsedBase = base;
+                    const std::size_t myBorderBase = base + recvFlagBytes[p];
+                    const std::size_t peerUsedBase = base;
+                    const std::size_t peerBorderBase = base + sentFlagBytes[p];
+
+                    std::vector<std::size_t> &ghosts = out.ghostIndices[p];
+                    std::size_t wGhost = 0;
+                    for(std::size_t j = 0; j < ghosts.size(); ++j)
+                    {
+                        const std::uint8_t bit = static_cast<std::uint8_t>(1u << (j & 7u));
+                        const bool keep = ((sendBuf[myUsedBase + (j >> 3)] & bit) != 0) ||
+                                          ((recvBuf[peerBorderBase + (j >> 3)] & bit) != 0);
+                        if(keep)
+                        {
+                            const std::size_t g = ghosts[j];
+                            ghosts[wGhost++] = g;
+                            if(g < totalPoints)
+                            {
+                                keepMeshPoint[g] = 1;
+                            }
+                        }
+                    }
+                    ghosts.resize(wGhost);
+
+                    std::vector<std::size_t> &sentPts = out.duplicatedPoints[p];
+                    std::size_t wSent = 0;
+                    for(std::size_t j = 0; j < sentPts.size(); ++j)
+                    {
+                        const std::uint8_t bit = static_cast<std::uint8_t>(1u << (j & 7u));
+                        const bool keep = ((sendBuf[myBorderBase + (j >> 3)] & bit) != 0) ||
+                                          ((recvBuf[peerUsedBase + (j >> 3)] & bit) != 0);
+                        if(keep)
+                        {
+                            sentPts[wSent++] = sentPts[j];
+                        }
+                    }
+                    sentPts.resize(wSent);
+
+                    if(not ghosts.empty() || not sentPts.empty())
+                    {
+                        if(writePeer != p)
+                        {
+                            out.duplicatedProcs[writePeer] = out.duplicatedProcs[p];
+                            out.duplicatedPoints[writePeer] = std::move(out.duplicatedPoints[p]);
+                            out.ghostIndices[writePeer] = std::move(out.ghostIndices[p]);
+                        }
+                        ++writePeer;
+                    }
+                }
+                out.duplicatedProcs.resize(writePeer);
+                out.duplicatedPoints.resize(writePeer);
+                out.ghostIndices.resize(writePeer);
+            }
+
+            // 2. Compact out.points / out.CM / out.faceNeighbors / out.ghostRankIndex / out.ghostIndices
+            //    so unused non-Voronoi ghosts do not bloat GetTotalPointNumber() in downstream arrays.
+            if(totalPoints > ghostStart)
+            {
+                bool anyDropped = false;
+                for(std::size_t p = ghostStart; p < totalPoints; ++p)
+                {
+                    if(keepMeshPoint[p] == 0)
+                    {
+                        anyDropped = true;
+                        break;
+                    }
+                }
+                if(anyDropped)
+                {
+                    std::vector<std::size_t> remap(totalPoints, NO_INDEX);
+                    for(std::size_t p = 0; p < ghostStart; ++p)
+                    {
+                        remap[p] = p;
+                    }
+                    std::size_t writePos = ghostStart;
+                    for(std::size_t p = ghostStart; p < totalPoints; ++p)
+                    {
+                        if(keepMeshPoint[p] != 0)
+                        {
+                            remap[p] = writePos;
+                            if(writePos != p)
+                            {
+                                out.points[writePos] = out.points[p];
+                                if(p < out.CM.size())
+                                {
+                                    out.CM[writePos] = out.CM[p];
+                                }
+                            }
+                            ++writePos;
+                        }
+                    }
+                    out.points.resize(writePos);
+                    if(out.CM.size() == totalPoints)
+                    {
+                        out.CM.resize(writePos);
+                    }
+
+                    for(auto &[n0, n1] : out.faceNeighbors)
+                    {
+                        if(n0 >= ghostStart && n0 < totalPoints)
+                        {
+                            n0 = remap[n0];
+                        }
+                        if(n1 >= ghostStart && n1 < totalPoints)
+                        {
+                            n1 = remap[n1];
+                        }
+                    }
+
+                    if(not out.ghostRankIndex.empty())
+                    {
+                        AllPointsMap newGhostRankIndex;
+                        newGhostRankIndex.reserve(out.ghostRankIndex.size());
+                        for(const auto &[oldMeshIdx, allPointIdx] : out.ghostRankIndex)
+                        {
+                            if(oldMeshIdx < totalPoints && remap[oldMeshIdx] != NO_INDEX)
+                            {
+                                newGhostRankIndex.emplace_hint(newGhostRankIndex.end(), remap[oldMeshIdx], allPointIdx);
+                            }
+                        }
+                        out.ghostRankIndex = std::move(newGhostRankIndex);
+                    }
+
+                    for(std::vector<std::size_t> &peerGhosts : out.ghostIndices)
+                    {
+                        for(std::size_t &g : peerGhosts)
+                        {
+                            if(g >= ghostStart && g < totalPoints)
+                            {
+                                g = remap[g];
+                            }
+                        }
+                    }
+                }
             }
         }
     #endif // MADVORO_WITH_MPI

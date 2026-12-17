@@ -204,7 +204,7 @@ template <typename PointT>
 class GhostSearch
 {
 public:
-    static constexpr std::size_t MAX_POINTS_TO_GET = 48;
+    static constexpr std::size_t MAX_POINTS_TO_GET = 32;
     static constexpr std::size_t LOCAL_MAX_POINTS_TO_GET = 128;
     static constexpr double RADIUS_GROWTH = 1.35;
     static constexpr double CARRIED_RADIUS_FACTOR = 1.1;
@@ -870,7 +870,7 @@ private:
         }
         if constexpr(std::is_same_v<Query, SmallRangeQueryData<PointT>>)
         {
-            // Decouple local non-target search from remote MAX_POINTS_TO_GET=15 so partial-build boundary cells
+            // Decouple local non-target search from remote MAX_POINTS_TO_GET so partial-build boundary cells
             // collect all local neighbors without overflowing into remote BigRangeAgent, while still flagging
             // overflow if a genuinely oversized radius truncates at LOCAL_MAX_POINTS_TO_GET.
             std::vector<SmallRangeQueryData<PointT>> localQueries = queries;
