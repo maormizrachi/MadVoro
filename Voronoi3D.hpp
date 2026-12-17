@@ -1422,13 +1422,18 @@ std::vector<PointT> Voronoi3D<PointT>::PrepareToBuildParallel(const std::vector<
         TraceMark = Pbt::Clock::now();
     }
     
-    int canDoRebalance = ((not suppressRebalancing) and (indicesToBuild.size() == allPoints.size()))? 1 : 0;
-    MPI_Allreduce(MPI_IN_PLACE, &canDoRebalance, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-    bool allowRebalance = (canDoRebalance == 1);
-
-    int canDoExchange = (not suppressExchange) ? 1 : 0;
-    MPI_Allreduce(MPI_IN_PLACE, &canDoExchange, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-    bool allowExchange = (canDoExchange == 1);
+    int allowFlags[2] = {
+        ((not suppressRebalancing) and (indicesToBuild.size() == allPoints.size())) ? 1 : 0,
+        (not suppressExchange) ? 1 : 0
+    };
+    MPI_Allreduce(MPI_IN_PLACE, allowFlags, 2, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+    bool allowRebalance = (allowFlags[0] == 1);
+    bool allowExchange = (allowFlags[1] == 1);
+    if(allowExchange)
+    {
+        this->real_duplicated_proc.clear();
+        this->real_duplicated_points.clear();
+    }
 
     if(Tracing)
     {
@@ -3004,8 +3009,17 @@ void Voronoi3D<PointT>::BuildCells(bool otherRanks, const std::vector<PointT> *k
             {
                 throw MadVoro::Exception::MadVoroException("BuildCells: environment agent is null");
             }
-            // the last build's real ghosts go first
-            request.emplace(typename DistributedBuilder<PointT>::ExchangeRequest{envAgent, this->real_duplicated_proc, this->real_duplicated_points, MPI_COMM_WORLD});
+            // Carry previous full-build real ghosts only on full builds so FULL/b34 ghosts never bloat
+            // tiny b30/b31 partial builds or get wiped before the next full/b34 build.
+            const bool isLocalFullBuild = (this->Norg_ == this->allMyPoints.size());
+            if(isLocalFullBuild)
+            {
+                request.emplace(typename DistributedBuilder<PointT>::ExchangeRequest{envAgent, this->real_duplicated_proc, this->real_duplicated_points, MPI_COMM_WORLD});
+            }
+            else
+            {
+                request.emplace(typename DistributedBuilder<PointT>::ExchangeRequest{envAgent, {}, {}, MPI_COMM_WORLD});
+            }
         }
         this->builder_.Build(domain, subdomains, this->allMyPoints, cells, this->radiuses, knownGhosts, request ? &*request : nullptr, built, traceRounds);
     #else // MADVORO_WITH_MPI

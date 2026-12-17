@@ -494,11 +494,42 @@ private:
         // sends each rank of `request` its carried points (of the cells), and gives the points received: the ranks and indices sent and received (each received point's index among them)
         void CarryGhosts(const ExchangeRequest &request, const std::vector<PointT> &rankPoints, std::size_t cellsNum, std::vector<PointT> &carried, std::vector<int> &sentProcs, std::vector<std::vector<std::size_t>> &sentPoints, std::vector<int> &receivedProcs, std::vector<std::vector<std::size_t>> &receivedPoints) const
         {
+            carried.clear();
+            int hasAnyCarry = 0;
+            const std::size_t carryCount = std::min(request.carryProcs.size(), request.carryPoints.size());
+            for(std::size_t k = 0; k < carryCount; ++k)
+            {
+                for(const std::size_t &pointIdx : request.carryPoints[k])
+                {
+                    if(pointIdx < rankPoints.size())
+                    {
+                        hasAnyCarry = 1;
+                        break;
+                    }
+                }
+                if(hasAnyCarry != 0)
+                {
+                    break;
+                }
+            }
+            // Skip carrying ghosts whenever no rank has carried ghosts OR any rank is doing a partial build,
+            // preventing FULL/b34 carried ghosts from bloating tiny b30/b31 partial triangulations and
+            // avoiding 3*comm_size vector allocations on the common empty/partial fast path.
+            int carryVotes[2] = {
+                hasAnyCarry,
+                (cellsNum < rankPoints.size()) ? 1 : 0
+            };
+            MPI_Allreduce(MPI_IN_PLACE, carryVotes, 2, MPI_INT, MPI_MAX, request.comm);
+            if(carryVotes[0] == 0 or carryVotes[1] != 0)
+            {
+                return;
+            }
+
             int size = 1;
             MPI_Comm_size(request.comm, &size);
             std::vector<std::vector<PointT>> toSend(size);
             std::vector<std::vector<std::size_t>> sentIndices(size);
-            for(std::size_t k = 0; k < request.carryProcs.size(); ++k)
+            for(std::size_t k = 0; k < carryCount; ++k)
             {
                 const int rank = request.carryProcs[k];
                 for(const std::size_t &pointIdx : request.carryPoints[k])
@@ -510,21 +541,15 @@ private:
                     }
                 }
             }
-            int hasData = std::any_of(toSend.begin(), toSend.end(), [](const std::vector<PointT> &points) { return not points.empty(); }) ? 1 : 0;
-            MPI_Allreduce(MPI_IN_PLACE, &hasData, 1, MPI_INT, MPI_MAX, request.comm);
             std::vector<std::vector<std::size_t>> receivedIndices(size);
-            carried.clear();
-            if(hasData != 0)
+            const std::vector<std::vector<PointT>> received = MPI_Exchange_all_to_all_sparse(toSend, request.comm);
+            for(int rank = 0; rank < size; ++rank)
             {
-                const std::vector<std::vector<PointT>> received = MPI_Exchange_all_to_all_sparse(toSend, request.comm);
-                for(int rank = 0; rank < size; ++rank)
+                for(std::size_t i = 0; i < received[rank].size(); ++i)
                 {
-                    for(std::size_t i = 0; i < received[rank].size(); ++i)
-                    {
-                        receivedIndices[rank].push_back(carried.size() + i);
-                    }
-                    carried.insert(carried.end(), received[rank].begin(), received[rank].end());
+                    receivedIndices[rank].push_back(carried.size() + i);
                 }
+                carried.insert(carried.end(), received[rank].begin(), received[rank].end());
             }
             for(int rank = 0; rank < size; ++rank)
             {
@@ -846,7 +871,7 @@ private:
         lap();
         out.stageSeconds[1] = phases.back();
         out.carriedGhostsIndex = part.points.size() + BOUNDING_POINTS;
-        if(carriedGhosts != nullptr)
+        if(carriedGhosts != nullptr and not carriedGhosts->empty())
         {
             part.points.insert(part.points.end(), carriedGhosts->begin(), carriedGhosts->end());
             part.builder->Add(*carriedGhosts);
@@ -1022,7 +1047,7 @@ private:
             });
         }
         out.carriedGhostsIndex = pointsNum + BOUNDING_POINTS + knownNum;
-        if(carriedGhosts != nullptr)
+        if(carriedGhosts != nullptr and not carriedGhosts->empty())
         {
             addOtherRankPoints(*carriedGhosts);
         }
