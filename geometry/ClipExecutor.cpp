@@ -28,13 +28,13 @@ namespace clip_executor_detail
         template<typename T>
         T *operator()(VOLT::vector<T> &values) const
         {
-            return this->stage.Write(values).data();
+            return this->stage.Write(values);
         }
 
         template<typename T>
         const T *operator()(const VOLT::vector<T> &values) const
         {
-            return this->stage.Read(values).data();
+            return this->stage.Read(values);
         }
     };
 
@@ -47,7 +47,7 @@ namespace clip_executor_detail
         template<typename T>
         T *operator()(const VOLT::vector<T> &values) const
         {
-            return const_cast<T *>((this->stage != nullptr) ? this->stage->Read(values).data() : values.data());
+            return const_cast<T *>((this->stage != nullptr) ? this->stage->Read(values) : values.data());
         }
     };
 
@@ -114,7 +114,7 @@ namespace clip_executor_detail
         const auto failed = stage.Write(errors);
         const auto faceCount = stage.Write(faces);
         const auto vertexCount = stage.Write(vertices);
-        stage.For(cells.size(), VOLT_LAMBDA(std::size_t i) {
+        stage.For(order.size(), VOLT_LAMBDA(std::size_t i) {
             const flat_index_t c = cells[i];
             LoopFaceScratch scratch;
             RawFaceCountSink sink;
@@ -132,7 +132,7 @@ namespace clip_executor_detail
         const auto skipped = stage.Read(skip);
         const auto firstFace = stage.Read(faces);
         const auto firstFaceVertex = stage.Read(vertices);
-        stage.For(cells.size(), VOLT_LAMBDA(std::size_t i) {
+        stage.For(order.size(), VOLT_LAMBDA(std::size_t i) {
             if(skipped[i] != 0)
                 return;
             LoopFaceScratch scratch;
@@ -437,7 +437,7 @@ ClipFinishReport ClipExecutor::Finish(const std::vector<flat_index_t> &order, co
 
     // The raw faces, counted, then written; a cell with a face too large for the loops' scratch on the host
     ClipMirrorsView mirrors;
-    mirrors.mirrorOf = stage.Read(mirrorOf).data();
+    mirrors.mirrorOf = stage.Read(mirrorOf);
     mirrors.wallCount = this->walls_.count;
     const VOLT::vector<flat_index_t> cellOrder(order.begin(), order.end());
     VOLT::vector<ClipFinishError> errors(cellCount, VOLT::uninitialized);
@@ -491,7 +491,7 @@ ClipFinishReport ClipExecutor::Finish(const std::vector<flat_index_t> &order, co
     VOLT::vector<std::uint8_t> skip(cellCount, 0);
     for(const flat_index_t i : overflow)
         skip[i] = 1;
-    RawFaceFillSink loopSink{stage.Write(this->raw_.faceCell).data(), stage.Write(this->raw_.faceOther).data(), stage.Write(this->raw_.faceVertexOffsets).data(), stage.Write(this->raw_.faceVertices).data()};
+    RawFaceFillSink loopSink{stage.Write(this->raw_.faceCell), stage.Write(this->raw_.faceOther), stage.Write(this->raw_.faceVertexOffsets), stage.Write(this->raw_.faceVertices)};
     clip_executor_detail::FillRawFaces(stage, cells, cellOrder, firstVertex, mirrors, skip, faceOffsets, vertexOffsets, loopSink);
     if(not overflow.empty())
     {

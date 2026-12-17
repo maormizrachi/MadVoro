@@ -118,7 +118,7 @@ struct FlatMesh
     template<typename Stage>
     FlatMeshView View(Stage &stage) const
     {
-        return this->MakeView([&stage](const auto &values) { return stage.Read(values).data(); });
+        return this->MakeView([&stage](const auto &values) { return stage.Read(values); });
     }
 
 private:

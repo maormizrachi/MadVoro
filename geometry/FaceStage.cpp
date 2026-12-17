@@ -216,7 +216,7 @@ FaceStageReport FaceStage::Finish(const RawFaces &raw, const VOLT::vector<std::u
     this->areas_.resize(faceCount, VOLT::uninitialized);
     this->cms_.clear();
     this->cms_.resize(faceCount, VOLT::uninitialized);
-    const RawFacesView view = face_stage_detail::MakeView(raw, [&stage](const auto &values) { return stage.Read(values).data(); });
+    const RawFacesView view = face_stage_detail::MakeView(raw, [&stage](const auto &values) { return stage.Read(values); });
     const auto loose = stage.Read(looseAreaCut);
     {
         const auto results = stage.Write(this->results_);
@@ -226,7 +226,7 @@ FaceStageReport FaceStage::Finish(const RawFaces &raw, const VOLT::vector<std::u
         const auto cms = stage.Write(this->cms_);
         stage.For(faceCount, VOLT_LAMBDA(std::size_t f) {
             LoopScratch scratch;
-            results[f] = FinishRawFace(view, f, loose.data(), scratch.View(), cleaned.data() + view.faceVertexOffsets[f], sizes[f], areas[f], cms[f]);
+            results[f] = FinishRawFace(view, f, loose, scratch.View(), cleaned + view.faceVertexOffsets[f], sizes[f], areas[f], cms[f]);
         });
     }
 
@@ -370,11 +370,11 @@ void ComputeCellMoments(const VOLT::vector<FlatPoint> &points, FlatVoronoi &out)
         const auto generators = stage.Read(points);
         const auto order = stage.Read(out.cellOrder);
         ConstFlatVoronoiView view;
-        view.cellFaceOffsets = stage.Read(out.cellFaceOffsets).data();
-        view.cellFaces = stage.Read(out.cellFaces).data();
-        view.faceVertexOffsets = stage.Read(out.faceVertexOffsets).data();
-        view.faceVertices = stage.Read(out.faceVertices).data();
-        view.vertices = stage.Read(out.vertices).data();
+        view.cellFaceOffsets = stage.Read(out.cellFaceOffsets);
+        view.cellFaces = stage.Read(out.cellFaces);
+        view.faceVertexOffsets = stage.Read(out.faceVertexOffsets);
+        view.faceVertices = stage.Read(out.faceVertices);
+        view.vertices = stage.Read(out.vertices);
         view.cellCount = cells;
         const auto volume = stage.Write(out.cellVolume);
         const auto cm = stage.Write(out.cellCM);

@@ -40,10 +40,10 @@ void ComputeCircumcenters(const FlatMesh &mesh, const VOLT::vector<std::uint8_t>
     const FlatMeshView meshView = mesh.View(stage);
     const auto mask = stage.Read(compute);
     FlatVoronoiView view;
-    view.vertices = stage.Write(out.vertices).data();
-    view.tetraRadius = stage.Write(out.tetraRadius).data();
-    view.tetraStatus = stage.Write(out.tetraStatus).data();
-    stage.For(mask.size(), VOLT_LAMBDA(std::size_t t) {
+    view.vertices = stage.Write(out.vertices);
+    view.tetraRadius = stage.Write(out.tetraRadius);
+    view.tetraStatus = stage.Write(out.tetraStatus);
+    stage.For(compute.size(), VOLT_LAMBDA(std::size_t t) {
         if(mask[t] != 0)
             CircumcenterOfTetra(t, meshView, view);
     });
@@ -170,7 +170,7 @@ FaceBuildReport BuildRawFaces(const FlatMesh &mesh, const std::vector<flat_index
     const auto fillSink = [&raw](const auto &elements, flat_index_t face, flat_index_t vertex) {
         return RawFaceFillSink{elements(raw.faceCell), elements(raw.faceOther), elements(raw.faceVertexOffsets), elements(raw.faceVertices), face, vertex};
     };
-    const RawFaceFillSink loopSink = fillSink([&stage](auto &values) { return stage.Write(values).data(); }, 0, 0);
+    const RawFaceFillSink loopSink = fillSink([&stage](auto &values) { return stage.Write(values); }, 0, 0);
     stage.For(pointCount, VOLT_LAMBDA(std::size_t i) {
         if(skipped[i] != 0)
             return;
