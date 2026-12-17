@@ -5,6 +5,7 @@
 #ifdef MADVORO_WITH_MPI
 
 #include <algorithm>
+#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <utility>
@@ -100,6 +101,11 @@ public:
     const BigRangeAgent<PointT> &GetBigAgent(void) const
     {
         return this->bigAgent;
+    }
+
+    const std::vector<std::uint8_t> &LastBigBatchPruned(void) const
+    {
+        return this->bigAgent.GetLastBatchPruned();
     }
 
     const SmallRangeAgent<PointT> &GetSmallAgent(void) const

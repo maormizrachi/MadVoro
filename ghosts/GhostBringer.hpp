@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -152,7 +154,7 @@ namespace ghost_detail
     #ifdef MADVORO_WITH_MPI
         // The domains' searches that reach other ranks (of one kind), in one exchange; returns received point count
         template <typename PointT, typename Query>
-        std::size_t ExchangeGhostQueries(std::vector<GhostDomain<PointT>> &domains, GhostExchange<PointT> &exchange, GhostReceiver<PointT> &receiver)
+        std::size_t ExchangeGhostQueries(std::vector<GhostDomain<PointT>> &domains, GhostExchange<PointT> &exchange, GhostReceiver<PointT> &receiver, int commSize)
         {
             constexpr bool big = std::is_same_v<Query, BigRangeQueryData<PointT>>;
             const auto queriesOf = [](const GhostSearch<PointT> &search) -> const std::vector<Query> &
@@ -183,6 +185,38 @@ namespace ghost_detail
                 }
             }
             QueryBatchInfo<Query, PointT> batchInfo = exchange.Exchange(queries);
+            if constexpr(big)
+            {
+                if(commSize > 1 and not origins.empty())
+                {
+                    const std::vector<std::uint8_t> &pruned = exchange.LastBigBatchPruned();
+                    if(pruned.size() == origins.size())
+                    {
+                        for(std::size_t id = 0; id < origins.size(); ++id)
+                        {
+                            if(pruned[id] != 0)
+                            {
+                                const auto &[d, j] = origins[id];
+                                domains[d].search->MarkBigQueryPruned(j);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // Defensive fallback: if pruning telemetry length ever disagrees with origins,
+                        // conservatively mark every remote big query pruned rather than risking early exit.
+                        assert(pruned.size() == origins.size());
+                        for(const auto &[d, j] : origins)
+                        {
+                            domains[d].search->MarkBigQueryPruned(j);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                (void)commSize;
+            }
             const std::size_t receivedCount = batchInfo.result.size();
             const std::size_t first = receiver.Receive(batchInfo.result);
             if(not receiver.Pooled())
@@ -301,6 +335,11 @@ namespace ghost_detail
             exchange->SetBatchTrace(&bigBatchTrace, &smallBatchTrace);
         }
     #endif // MADVORO_WITH_MPI
+    #ifdef MADVORO_WITH_MPI
+        forEach(domains.size(), [&](std::size_t d) { domains[d].search->PrePassLocal(*domains[d].mesh, exchange); });
+    #else // MADVORO_WITH_MPI
+        forEach(domains.size(), [&](std::size_t d) { domains[d].search->PrePassLocal(*domains[d].mesh); });
+    #endif // MADVORO_WITH_MPI
     while(true)
     {
         const auto roundStart = std::chrono::steady_clock::now();
@@ -386,7 +425,7 @@ namespace ghost_detail
                 }
                 if(globalVote[2] > 0)
                 {
-                    const std::size_t recBig = ghost_detail::ExchangeGhostQueries<PointT, BigRangeQueryData<PointT>>(domains, *exchange, *receiver);
+                    const std::size_t recBig = ghost_detail::ExchangeGhostQueries<PointT, BigRangeQueryData<PointT>>(domains, *exchange, *receiver, size);
                     round[1] = lap();
                     if(tracing)
                     {
@@ -403,7 +442,7 @@ namespace ghost_detail
                 }
                 if(globalVote[1] > 0)
                 {
-                    const std::size_t recSmall = ghost_detail::ExchangeGhostQueries<PointT, SmallRangeQueryData<PointT>>(domains, *exchange, *receiver);
+                    const std::size_t recSmall = ghost_detail::ExchangeGhostQueries<PointT, SmallRangeQueryData<PointT>>(domains, *exchange, *receiver, size);
                     round[2] = lap();
                     if(tracing)
                     {

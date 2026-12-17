@@ -21,6 +21,7 @@
 #include "ParallelAnswers.hpp"
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <sstream>
 #include <string>
 #include <boost/container/flat_map.hpp>
@@ -272,6 +273,20 @@ private:
             inline double GetIndexBuildSeconds() const{return this->indexBuildSeconds;}
             inline size_t GetIndexedLeafCount() const{return this->indexedLeafCount;}
             inline void SetTiming(bool Timing){this->timing = Timing;}
+            inline void BeginPrunedTracking(size_t expectedQueries) const
+            {
+                this->lastBatchPruned_.clear();
+                this->lastBatchPruned_.reserve(expectedQueries);
+                this->trackBatchPruned_ = true;
+            }
+            inline void EndPrunedTracking() const
+            {
+                this->trackBatchPruned_ = false;
+            }
+            inline const std::vector<std::uint8_t> &GetLastBatchPruned() const
+            {
+                return this->lastBatchPruned_;
+            }
 
             inline typename EnvironmentAgent<PointT>::RanksSet getTalkList(const BigRangeQueryData<PointT> &query) const override
             {
@@ -290,19 +305,32 @@ private:
 
                 if(intersectingRanks.size() == 1)
                 {
+                    if(this->trackBatchPruned_)
+                    {
+                        this->lastBatchPruned_.push_back(0);
+                    }
                     return intersectingRanks;
                 }
                 
                 if(not this->supportsFurthestClosestRanks)
                 {
+                    if(this->trackBatchPruned_)
+                    {
+                        this->lastBatchPruned_.push_back(0);
+                    }
                     return intersectingRanks;
                 }
                 
                 if(not query.askOnlyClose)
                 {
+                    if(this->trackBatchPruned_)
+                    {
+                        this->lastBatchPruned_.push_back(0);
+                    }
                     return intersectingRanks;
                 }
 
+                typename EnvironmentAgent<PointT>::RanksSet selected;
                 if(not this->usesRestricted())
                 {
                     auto it = this->resultCache.find(query.pointIdx);
@@ -312,22 +340,46 @@ private:
                         it = this->resultCache.find(query.pointIdx);
                     }
                     const typename HilbertCurveEnvironmentAgent<PointT>::DistancesVector &distances = (*it).second;
-                    return this->selectCloseRanks(query, intersectingRanks, [&distances](int _rank) -> const std::pair<coord_type, coord_type>& {return distances[_rank];});
+                    selected = this->selectCloseRanks(query, intersectingRanks, [&distances](int _rank) -> const std::pair<coord_type, coord_type>& {return distances[_rank];});
+                }
+                else
+                {
+                    // Restricted lookup via per-owner leaf index for DistributedOctEnvironmentAgent.
+                    // The entry of a point keeps the point of its first query, as the dense cache does,
+                    // and gains the owners of later queries of the same point (other tetrahedra).
+                    auto sit = this->sparseCache.find(query.pointIdx);
+                    if(sit == this->sparseCache.end())
+                    {
+                        SparseEntry newEntry;
+                        newEntry.point = query.originalPoint;
+                        sit = this->sparseCache.emplace(query.pointIdx, std::move(newEntry)).first;
+                    }
+                    SparseEntry &entry = (*sit).second;
+                    this->fillOwners(entry, intersectingRanks);
+                    selected = this->selectCloseRanks(query, intersectingRanks, [&entry](int _rank) -> const std::pair<coord_type, coord_type>& {return (*entry.owners.find(_rank)).second;});
                 }
 
-                // Restricted lookup via per-owner leaf index for DistributedOctEnvironmentAgent.
-                // The entry of a point keeps the point of its first query, as the dense cache does,
-                // and gains the owners of later queries of the same point (other tetrahedra).
-                auto sit = this->sparseCache.find(query.pointIdx);
-                if(sit == this->sparseCache.end())
+                if(this->trackBatchPruned_)
                 {
-                    SparseEntry newEntry;
-                    newEntry.point = query.originalPoint;
-                    sit = this->sparseCache.emplace(query.pointIdx, std::move(newEntry)).first;
+                    size_t remoteIntersecting = 0;
+                    for(const int &_rank : intersectingRanks)
+                    {
+                        if(_rank != this->rank)
+                        {
+                            ++remoteIntersecting;
+                        }
+                    }
+                    size_t remoteSelected = 0;
+                    for(const int &_rank : selected)
+                    {
+                        if(_rank != this->rank)
+                        {
+                            ++remoteSelected;
+                        }
+                    }
+                    this->lastBatchPruned_.push_back((remoteSelected < remoteIntersecting) ? static_cast<std::uint8_t>(1) : static_cast<std::uint8_t>(0));
                 }
-                SparseEntry &entry = (*sit).second;
-                this->fillOwners(entry, intersectingRanks);
-                return this->selectCloseRanks(query, intersectingRanks, [&entry](int _rank) -> const std::pair<coord_type, coord_type>& {return (*entry.owners.find(_rank)).second;});
+                return selected;
             }
 
         private:
@@ -461,6 +513,8 @@ private:
             mutable double distanceSeconds = 0;
             mutable double indexBuildSeconds = 0;
             mutable size_t indexedLeafCount = 0;
+            mutable std::vector<std::uint8_t> lastBatchPruned_;
+            mutable bool trackBatchPruned_ = false;
             #ifdef MADVORO_WITH_MPI
                 std::function<typename HilbertCurveEnvironmentAgent<PointT>::DistancesVector(const PointT&)> getFurthestClosestRanks;
             #endif // MADVORO_WITH_MPI
@@ -503,8 +557,19 @@ public:
     #ifdef MADVORO_WITH_MPI
         inline QueryBatchInfo<BigRangeQueryData<PointT>, PointT> runBatch(const std::vector<BigRangeQueryData<PointT>> &queries)
         {
+            this->talkAgent->BeginPrunedTracking(queries.size());
+            struct TrackingGuard
+            {
+                const BigRangeTalkAgent *talk;
+                ~TrackingGuard() { talk->EndPrunedTracking(); }
+            } guard{this->talkAgent};
             return this->queryAgent->runBatch(queries);
         };
+
+        inline const std::vector<std::uint8_t> &GetLastBatchPruned() const
+        {
+            return this->talkAgent->GetLastBatchPruned();
+        }
 
         // (see QueryAgent::setParallelFor)
         inline void setParallelFor(typename QueryAgent<BigRangeQueryData<PointT>, PointT>::ParallelFor loop)

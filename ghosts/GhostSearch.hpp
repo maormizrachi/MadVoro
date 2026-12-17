@@ -6,6 +6,7 @@
 #include <array>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <iostream>
 #include <limits>
 #include <set>
@@ -204,7 +205,9 @@ class GhostSearch
 {
 public:
     static constexpr std::size_t MAX_POINTS_TO_GET = 15;
-    static constexpr double RADIUS_GROWTH = 1.1;
+    static constexpr std::size_t LOCAL_MAX_POINTS_TO_GET = 128;
+    static constexpr double RADIUS_GROWTH = 1.35;
+    static constexpr double CARRIED_RADIUS_FACTOR = 1.1;
     static constexpr double LARGE_RADIUS_SHRINK = 0.95;
 
     // `finder` searches the rank's points; `imageFinder`, for the box's periodic images
@@ -284,7 +287,105 @@ public:
             }
         }
         this->checkedVertices.clear();
+        this->bigQueryPruned_.clear();
+        this->mirroredThisRound_.clear();
         this->iterations = 0;
+    }
+
+    //! \brief 0-MPI local non-target pre-pass before Round 1: closes interior partial-build cells locally using
+    //! rankFinder_ so they never trigger unnecessary remote rounds or MAX_POINTS_TO_GET overflows.
+    template <typename Reach = std::nullptr_t>
+    void PrePassLocal(GhostSearchMesh<PointT> &mesh, const Reach *reachesOtherRanks = nullptr)
+    {
+        if(this->HasPeriodicBoundaries() or this->smallPoints.empty() or not this->CanFindLocalPoints(mesh.RankPointsNum()))
+        {
+            return;
+        }
+        std::vector<std::size_t> candidates(this->smallPoints.begin(), this->smallPoints.end());
+        std::vector<std::size_t> nextCandidates;
+        std::vector<SmallRangeQueryData<PointT>> localQueries;
+        std::vector<std::pair<std::size_t, PointT>> found;
+        constexpr int kMaxLocalPrePassIters = 4;
+        for(int iter = 0; iter < kMaxLocalPrePassIters and not candidates.empty(); ++iter)
+        {
+            localQueries.clear();
+            localQueries.reserve(candidates.size());
+            for(const std::size_t cell : candidates)
+            {
+                const double radius = this->currentRadiuses[cell];
+                if(radius <= 0)
+                {
+                    continue;
+                }
+                const PointT &point = mesh.Point(cell);
+                if(this->CutsAnyBoxFace(point, radius))
+                {
+                    continue;
+                }
+                SmallRangeQueryData<PointT> query;
+                query.pointIdx = cell;
+                query.center = {point.x, point.y, point.z};
+                query.radius = radius;
+                query.maxPointsToGet = LOCAL_MAX_POINTS_TO_GET + 1;
+                if constexpr(not std::is_same_v<Reach, std::nullptr_t>)
+                {
+                    if(reachesOtherRanks != nullptr and reachesOtherRanks->ReachesOtherRanks(query))
+                    {
+                        continue;
+                    }
+                }
+                localQueries.push_back(query);
+            }
+            if(localQueries.empty())
+            {
+                break;
+            }
+            const std::vector<std::vector<size_t>> answers = this->useBitset_
+                ? this->smallAgent.selfBatchAnswerBitset(localQueries, this->ignoreBitsets_, this->finderPointCount_)
+                : this->smallAgent.selfBatchAnswer(localQueries, this->ignorePoints);
+            found.clear();
+            for(size_t i = 0; i < answers.size(); ++i)
+            {
+                for(const size_t &pointIdxInAll : answers[i])
+                {
+                    if(this->useBitset_)
+                    {
+                        ++this->ignoreDirectCount_;
+                    }
+                    found.emplace_back(pointIdxInAll, localQueries[i].imageTranslation);
+                }
+            }
+            if(not found.empty())
+            {
+                mesh.AddRankPoints(found);
+            }
+            nextCandidates.clear();
+            for(size_t i = 0; i < localQueries.size(); ++i)
+            {
+                const std::size_t cell = localQueries[i].pointIdx;
+                if(answers[i].size() > LOCAL_MAX_POINTS_TO_GET)
+                {
+                    // Local search truncated: keep in smallPoints for Round 1 without declaring finished.
+                    continue;
+                }
+                const double maxRadius = this->CellMaxRadius(mesh, cell);
+                if(this->currentRadiuses[cell] >= 2 * maxRadius)
+                {
+                    mesh.SetCarriedRadius(cell, CARRIED_RADIUS_FACTOR * (2 * maxRadius));
+                    this->smallPoints.erase(cell);
+                }
+                else
+                {
+                    this->currentRadiuses[cell] *= RADIUS_GROWTH;
+                    nextCandidates.push_back(cell);
+                }
+            }
+            candidates.swap(nextCandidates);
+            if(not this->CanFindLocalPoints(mesh.RankPointsNum()))
+            {
+                break;
+            }
+        }
     }
 
     //! \brief Backward-compatible overload without wedge options
@@ -331,6 +432,8 @@ public:
         }
         this->remoteSmall.clear();
         this->remoteBig.clear();
+        this->bigQueryPruned_.assign(this->bigQueries.size(), 0);
+        this->mirroredThisRound_.clear();
         if constexpr(not std::is_same_v<Reach, std::nullptr_t>)
         {
             if(reachesOtherRanks != nullptr)
@@ -448,6 +551,15 @@ public:
         #endif // NDEBUG
     }
 
+    //! \brief Records that remote BigRangeTalkAgent pruned at least one intersecting rank for `bigQueries[queryIndex]`
+    void MarkBigQueryPruned(std::size_t queryIndex)
+    {
+        if(queryIndex < this->bigQueryPruned_.size())
+        {
+            this->bigQueryPruned_[queryIndex] = 1;
+        }
+    }
+
     //! \brief Counts points other ranks sent for a cell's searches
     void CountFound(bool big, std::size_t cell, std::size_t count)
     {
@@ -507,6 +619,7 @@ public:
             {
                 newPoints.push_back(MirrorPoint(this->box[pairFacePoint.first], mesh.Point(pairFacePoint.second)));
                 sources.push_back(pairFacePoint);
+                this->mirroredThisRound_.insert(pairFacePoint.second);
             }
         }
         return newPoints;
@@ -532,22 +645,7 @@ public:
             }
             else
             {
-                double maxRadius = 0;
-                if(this->hasGeneratorPlane_)
-                {
-                    const PointT &point = mesh.Point(cell);
-                    mesh.CellVertices(cell, this->vertices);
-                    for(const PointT &vertex : this->vertices)
-                    {
-                        const double r3d = fastabs(vertex - point);
-                        const PointT projected = vertex - (ScalarProd(vertex, this->generatorPlaneNormal_) - this->generatorPlaneOffset_) * this->generatorPlaneNormal_;
-                        maxRadius = std::max(maxRadius, fastabs(projected - point) + 1e-6 * r3d);
-                    }
-                }
-                else
-                {
-                    maxRadius = mesh.CellRadius(cell);
-                }
+                const double maxRadius = this->CellMaxRadius(mesh, cell);
                 if(this->currentRadiuses[cell] < 2 * maxRadius)
                 {
                     this->currentRadiuses[cell] *= RADIUS_GROWTH;
@@ -556,17 +654,38 @@ public:
                 }
                 else
                 {
-                    mesh.SetCarriedRadius(cell, RADIUS_GROWTH * (2 * maxRadius));
+                    mesh.SetCarriedRadius(cell, CARRIED_RADIUS_FACTOR * (2 * maxRadius));
                     ++this->lastRoundFinishedPoints_;
                 }
             }
         }
+        boost::container::flat_set<size_t> prunedBigCells;
+        for(size_t j = 0; j < this->bigQueries.size(); ++j)
+        {
+            const BigRangeQueryData<PointT> &query = this->bigQueries[j];
+            const bool pruned = (j < this->bigQueryPruned_.size() and this->bigQueryPruned_[j] != 0);
+            if(pruned)
+            {
+                prunedBigCells.insert(query.pointIdx);
+            }
+            else if(query.askOnlyClose and not this->hasGeneratorPlane_ and ImageCode(query.imageTranslation) == ZERO_IMAGE_CODE and
+                    this->bigResults[query.pointIdx] == 0 and
+                    this->mirroredThisRound_.find(query.pointIdx) == this->mirroredThisRound_.end())
+            {
+                // Every intersecting rank (base + periodic + local) returned 0 points and no new mirror was added,
+                // so the 1-point BigRange cap did not truncate and this vertex ball is provably empty.
+                this->checkedVertices.insert({query.center.x, query.center.y, query.center.z});
+            }
+        }
         for(const std::pair<size_t, size_t> &cellResult : this->bigResults)
         {
-            // a large cell is done once its searches find nothing
-            if((this->iterations == this->firstLargeIteration.at(cellResult.first)) or (cellResult.second > 0))
+            const size_t cell = cellResult.first;
+            const bool hadPruned = (prunedBigCells.find(cell) != prunedBigCells.end());
+            const bool hadNewMirror = (this->mirroredThisRound_.find(cell) != this->mirroredThisRound_.end());
+            // a large cell is done once every vertex ball was searched across all intersecting ranks and found nothing
+            if(hadPruned or (cellResult.second > 0) or hadNewMirror)
             {
-                newLargePoints.insert(cellResult.first);
+                newLargePoints.insert(cell);
             }
             else
             {
@@ -711,11 +830,74 @@ private:
         }
     }
 
+    double CellMaxRadius(GhostSearchMesh<PointT> &mesh, std::size_t cell)
+    {
+        if(this->hasGeneratorPlane_)
+        {
+            double maxRadius = 0;
+            const PointT &point = mesh.Point(cell);
+            mesh.CellVertices(cell, this->vertices);
+            for(const PointT &vertex : this->vertices)
+            {
+                const double r3d = fastabs(vertex - point);
+                const PointT projected = vertex - (ScalarProd(vertex, this->generatorPlaneNormal_) - this->generatorPlaneOffset_) * this->generatorPlaneNormal_;
+                maxRadius = std::max(maxRadius, fastabs(projected - point) + 1e-6 * r3d);
+            }
+            return maxRadius;
+        }
+        return mesh.CellRadius(cell);
+    }
+
+    bool CutsAnyBoxFace(const PointT &center, double radius) const
+    {
+        const Sphere<PointT> sphere(center, radius);
+        for(size_t i = 0; i < this->box.size(); ++i)
+        {
+            if(FaceSphereIntersections(this->box[i], sphere, this->normals[i]))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     template <typename Query, typename Agent>
     void Answer(const std::vector<Query> &queries, Agent &agent, boost::container::flat_map<size_t, size_t> &results, std::vector<std::pair<std::size_t, PointT>> &found, bool bitset, std::size_t pointCount)
     {
         if(queries.empty())
         {
+            return;
+        }
+        if constexpr(std::is_same_v<Query, SmallRangeQueryData<PointT>>)
+        {
+            // Decouple local non-target search from remote MAX_POINTS_TO_GET=15 so partial-build boundary cells
+            // collect all local neighbors without overflowing into remote BigRangeAgent, while still flagging
+            // overflow if a genuinely oversized radius truncates at LOCAL_MAX_POINTS_TO_GET.
+            std::vector<SmallRangeQueryData<PointT>> localQueries = queries;
+            for(SmallRangeQueryData<PointT> &q : localQueries)
+            {
+                q.maxPointsToGet = LOCAL_MAX_POINTS_TO_GET + 1;
+            }
+            const std::vector<std::vector<size_t>> answers = bitset
+                ? agent.selfBatchAnswerBitset(localQueries, this->ignoreBitsets_, pointCount)
+                : agent.selfBatchAnswer(localQueries, this->ignorePoints);
+            for(size_t i = 0; i < answers.size(); ++i)
+            {
+                const bool isDirect = (ImageCode(localQueries[i].imageTranslation) == ZERO_IMAGE_CODE);
+                for(const size_t &pointIdxInAll : answers[i])
+                {
+                    if(bitset and isDirect)
+                    {
+                        ++this->ignoreDirectCount_;
+                    }
+                    found.emplace_back(pointIdxInAll, localQueries[i].imageTranslation);
+                }
+                if(answers[i].size() > LOCAL_MAX_POINTS_TO_GET)
+                {
+                    size_t &cellCount = results[localQueries[i].pointIdx];
+                    cellCount = std::max(cellCount, MAX_POINTS_TO_GET + 1);
+                }
+            }
             return;
         }
         const std::vector<std::vector<size_t>> answers = bitset
@@ -766,6 +948,8 @@ private:
     std::vector<std::pair<size_t, size_t>> mirroredPoints;
     boost::container::flat_map<size_t, size_t> smallResults, bigResults;
     std::vector<size_t> remoteSmall, remoteBig;
+    std::vector<std::uint8_t> bigQueryPruned_;
+    boost::container::flat_set<size_t> mirroredThisRound_;
     std::vector<RemoteAnswer> remoteAnswers;
     #ifdef MADVORO_WITH_MPI
         SentPointsContainer unusedSent; // (local searches send nothing)
