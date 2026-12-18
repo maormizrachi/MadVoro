@@ -206,7 +206,8 @@ class GhostSearch
 {
 public:
     static constexpr std::size_t MAX_POINTS_TO_GET = 64;
-    static constexpr std::size_t PARTIAL_MAX_REMOTE_POINTS_TO_GET = 3 * MAX_POINTS_TO_GET;
+    static constexpr std::size_t PARTIAL_MAX_PEER_POINTS_TO_GET = 128;
+    static constexpr std::size_t PARTIAL_MAX_REMOTE_POINTS_TO_GET = 2 * PARTIAL_MAX_PEER_POINTS_TO_GET;
     static constexpr std::size_t LOCAL_MAX_POINTS_TO_GET = 128;
     static constexpr double RADIUS_GROWTH = 1.35;
     static constexpr double CARRIED_RADIUS_FACTOR = 1.1;
@@ -619,7 +620,7 @@ public:
 
     //! \brief Records a remote SmallRange query's result for `cell`: full builds preserve exact total-sum
     //! semantics (0 ULP Global invariance); partial builds overflow iff any individual peer truncated
-    //! (> MAX_POINTS_TO_GET) or total remote points exceed PARTIAL_MAX_REMOTE_POINTS_TO_GET.
+    //! (> PARTIAL_MAX_PEER_POINTS_TO_GET) or total remote points exceed PARTIAL_MAX_REMOTE_POINTS_TO_GET.
     void CountSmallRemote(std::size_t cell, std::size_t totalCount, std::size_t maxPeerCount, bool isPartial)
     {
         std::size_t &cellCount = this->smallResults[cell];
@@ -628,7 +629,7 @@ public:
             cellCount += totalCount;
             return;
         }
-        if(maxPeerCount > MAX_POINTS_TO_GET)
+        if(maxPeerCount > PARTIAL_MAX_PEER_POINTS_TO_GET)
         {
             cellCount = std::max(cellCount, PARTIAL_MAX_REMOTE_POINTS_TO_GET + 1);
             return;
@@ -863,6 +864,8 @@ private:
             // (marked after all the cells: a vertex of several cells is asked about for each)
             this->checkedVertices.insert(searched.begin(), searched.end());
         }
+        const std::size_t smallMaxPointsToGet =
+            (this->IsPartialBuild(mesh) ? PARTIAL_MAX_PEER_POINTS_TO_GET : MAX_POINTS_TO_GET) + 1;
         for(const size_t &cell : this->smallPoints)
         {
             if(this->currentRadiuses[cell] <= 0)
@@ -878,7 +881,7 @@ private:
             query.pointIdx = cell;
             query.center = {point.x, point.y, point.z};
             query.radius = this->currentRadiuses[cell];
-            query.maxPointsToGet = MAX_POINTS_TO_GET + 1;
+            query.maxPointsToGet = smallMaxPointsToGet;
         }
     }
 

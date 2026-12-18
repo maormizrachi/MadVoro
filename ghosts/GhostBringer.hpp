@@ -241,9 +241,9 @@ namespace ghost_detail
             if constexpr(not big)
             {
                 // Full builds preserve exact total-sum semantics (0 ULP Global invariance).
-                // Partial builds overflow iff an individual remote peer truncated (> MAX_POINTS_TO_GET)
+                // Partial builds overflow iff an individual remote peer truncated (> PARTIAL_MAX_PEER_POINTS_TO_GET)
                 // or total remote points exceed PARTIAL_MAX_REMOTE_POINTS_TO_GET: lazily inspect per-peer
-                // contiguous slices in batchInfo.result ONLY when MAX_POINTS_TO_GET < total <= PARTIAL_MAX_REMOTE_POINTS_TO_GET.
+                // contiguous slices in batchInfo.result ONLY when PARTIAL_MAX_PEER_POINTS_TO_GET < total <= PARTIAL_MAX_REMOTE_POINTS_TO_GET.
                 bool peerEndsReady = false;
                 bool contiguousPeers = false;
                 std::vector<std::size_t> peerEnds;
@@ -287,7 +287,7 @@ namespace ghost_detail
                 const auto maxSinglePeerCount = [&](const auto &answer) -> std::size_t
                 {
                     const std::size_t total = answer.resultIndices.size();
-                    if(total <= GhostSearch<PointT>::MAX_POINTS_TO_GET || total > GhostSearch<PointT>::PARTIAL_MAX_REMOTE_POINTS_TO_GET)
+                    if(total <= GhostSearch<PointT>::PARTIAL_MAX_PEER_POINTS_TO_GET || total > GhostSearch<PointT>::PARTIAL_MAX_REMOTE_POINTS_TO_GET)
                     {
                         return total;
                     }
@@ -360,7 +360,7 @@ namespace ghost_detail
                     else
                     {
                         const std::size_t total = answer.resultIndices.size();
-                        const std::size_t maxPeer = (total > GhostSearch<PointT>::MAX_POINTS_TO_GET && total <= GhostSearch<PointT>::PARTIAL_MAX_REMOTE_POINTS_TO_GET)
+                        const std::size_t maxPeer = (total > GhostSearch<PointT>::PARTIAL_MAX_PEER_POINTS_TO_GET && total <= GhostSearch<PointT>::PARTIAL_MAX_REMOTE_POINTS_TO_GET)
                             ? maxSinglePeerCount(answer)
                             : 0;
                         search.CountSmallRemote(cell, total, maxPeer, true);
