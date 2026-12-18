@@ -273,15 +273,17 @@ private:
             inline double GetIndexBuildSeconds() const{return this->indexBuildSeconds;}
             inline size_t GetIndexedLeafCount() const{return this->indexedLeafCount;}
             inline void SetTiming(bool Timing){this->timing = Timing;}
-            inline void BeginPrunedTracking(size_t expectedQueries) const
+            inline void BeginPrunedTracking(size_t expectedQueries, std::uint16_t directFanoutLimit = 0) const
             {
                 this->lastBatchPruned_.clear();
                 this->lastBatchPruned_.reserve(expectedQueries);
                 this->trackBatchPruned_ = true;
+                this->directFanoutLimit_ = directFanoutLimit;
             }
             inline void EndPrunedTracking() const
             {
                 this->trackBatchPruned_ = false;
+                this->directFanoutLimit_ = 0;
             }
             inline const std::vector<std::uint8_t> &GetLastBatchPruned() const
             {
@@ -328,6 +330,29 @@ private:
                         this->lastBatchPruned_.push_back(0);
                     }
                     return intersectingRanks;
+                }
+
+                // Fanout-gated askOnlyClose (active only when directFanoutLimit_ > 0, i.e. partial builds):
+                // normal clipped vertices touching <= directFanoutLimit_ remote ranks query all of them directly
+                // on Round 2 (eliminating the Round-3 verify round), while huge un-clipped outliers still prune.
+                if(this->directFanoutLimit_ > 0)
+                {
+                    std::size_t remoteIntersecting = 0;
+                    for(const int &_rank : intersectingRanks)
+                    {
+                        if(_rank != this->rank)
+                        {
+                            ++remoteIntersecting;
+                        }
+                    }
+                    if(remoteIntersecting <= static_cast<std::size_t>(this->directFanoutLimit_))
+                    {
+                        if(this->trackBatchPruned_)
+                        {
+                            this->lastBatchPruned_.push_back(0);
+                        }
+                        return intersectingRanks;
+                    }
                 }
 
                 typename EnvironmentAgent<PointT>::RanksSet selected;
@@ -535,6 +560,7 @@ private:
             mutable size_t indexedLeafCount = 0;
             mutable std::vector<std::uint8_t> lastBatchPruned_;
             mutable bool trackBatchPruned_ = false;
+            mutable std::uint16_t directFanoutLimit_ = 0; // fits in tail padding after bool (0 B struct growth)
             #ifdef MADVORO_WITH_MPI
                 std::function<typename HilbertCurveEnvironmentAgent<PointT>::DistancesVector(const PointT&)> getFurthestClosestRanks;
             #endif // MADVORO_WITH_MPI
@@ -575,9 +601,9 @@ public:
     }
 
     #ifdef MADVORO_WITH_MPI
-        inline QueryBatchInfo<BigRangeQueryData<PointT>, PointT> runBatch(const std::vector<BigRangeQueryData<PointT>> &queries)
+        inline QueryBatchInfo<BigRangeQueryData<PointT>, PointT> runBatch(const std::vector<BigRangeQueryData<PointT>> &queries, std::uint16_t directFanoutLimit = 0)
         {
-            this->talkAgent->BeginPrunedTracking(queries.size());
+            this->talkAgent->BeginPrunedTracking(queries.size(), directFanoutLimit);
             struct TrackingGuard
             {
                 const BigRangeTalkAgent *talk;

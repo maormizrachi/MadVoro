@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -184,7 +185,25 @@ namespace ghost_detail
                     origins.emplace_back(d, j);
                 }
             }
-            QueryBatchInfo<Query, PointT> batchInfo = exchange.Exchange(queries);
+            QueryBatchInfo<Query, PointT> batchInfo;
+            if constexpr(big)
+            {
+                constexpr std::uint16_t PARTIAL_BIG_DIRECT_FANOUT = 8;
+                bool anyPartial = false;
+                for(const GhostDomain<PointT> &domain : domains)
+                {
+                    if(domain.search->IsPartialBuild(*domain.mesh))
+                    {
+                        anyPartial = true;
+                        break;
+                    }
+                }
+                batchInfo = exchange.Exchange(queries, anyPartial ? PARTIAL_BIG_DIRECT_FANOUT : std::uint16_t(0));
+            }
+            else
+            {
+                batchInfo = exchange.Exchange(queries);
+            }
             if constexpr(big)
             {
                 if(commSize > 1 and not origins.empty())
@@ -219,12 +238,144 @@ namespace ghost_detail
             }
             const std::size_t receivedCount = batchInfo.result.size();
             const std::size_t first = receiver.Receive(batchInfo.result);
-            if(not receiver.Pooled())
+            if constexpr(not big)
             {
+                // Full builds preserve exact total-sum semantics (0 ULP Global invariance).
+                // Partial builds overflow iff an individual remote peer truncated (> MAX_POINTS_TO_GET)
+                // or total remote points exceed PARTIAL_MAX_REMOTE_POINTS_TO_GET: lazily inspect per-peer
+                // contiguous slices in batchInfo.result ONLY when MAX_POINTS_TO_GET < total <= PARTIAL_MAX_REMOTE_POINTS_TO_GET.
+                bool peerEndsReady = false;
+                bool contiguousPeers = false;
+                std::vector<std::size_t> peerEnds;
+                const auto ensurePeerEnds = [&](void)
+                {
+                    if(peerEndsReady)
+                    {
+                        return;
+                    }
+                    peerEndsReady = true;
+                    const std::vector<std::vector<std::size_t>> &peerRecv = exchange.LastSmallRecvPoints();
+                    peerEnds.reserve(peerRecv.size());
+                    std::size_t expected = 0;
+                    contiguousPeers = true;
+                    for(const std::vector<std::size_t> &slot : peerRecv)
+                    {
+                        if(slot.empty())
+                        {
+                            continue;
+                        }
+                        for(std::size_t k = 0; k < slot.size(); ++k)
+                        {
+                            if(slot[k] != expected + k)
+                            {
+                                contiguousPeers = false;
+                                break;
+                            }
+                        }
+                        if(not contiguousPeers)
+                        {
+                            break;
+                        }
+                        expected += slot.size();
+                        peerEnds.push_back(expected);
+                    }
+                    if(expected != receivedCount)
+                    {
+                        contiguousPeers = false;
+                    }
+                };
+                const auto maxSinglePeerCount = [&](const auto &answer) -> std::size_t
+                {
+                    const std::size_t total = answer.resultIndices.size();
+                    if(total <= GhostSearch<PointT>::MAX_POINTS_TO_GET || total > GhostSearch<PointT>::PARTIAL_MAX_REMOTE_POINTS_TO_GET)
+                    {
+                        return total;
+                    }
+                    ensurePeerEnds();
+                    if(not contiguousPeers || peerEnds.empty())
+                    {
+                        return total;
+                    }
+                    std::size_t maxCount = 0;
+                    std::size_t peerIdx = 0;
+                    std::size_t curPeer = std::numeric_limits<std::size_t>::max();
+                    std::size_t curCount = 0;
+                    bool monotonic = true;
+                    std::size_t prevIdx = 0;
+                    for(const std::size_t idx : answer.resultIndices)
+                    {
+                        if(curCount > 0 && idx < prevIdx)
+                        {
+                            monotonic = false;
+                            break;
+                        }
+                        prevIdx = idx;
+                        while(peerIdx < peerEnds.size() && idx >= peerEnds[peerIdx])
+                        {
+                            ++peerIdx;
+                        }
+                        if(peerIdx >= peerEnds.size())
+                        {
+                            return total;
+                        }
+                        if(peerIdx == curPeer)
+                        {
+                            ++curCount;
+                        }
+                        else
+                        {
+                            maxCount = std::max(maxCount, curCount);
+                            curPeer = peerIdx;
+                            curCount = 1;
+                        }
+                    }
+                    if(monotonic)
+                    {
+                        return std::max(maxCount, curCount);
+                    }
+                    maxCount = 0;
+                    std::vector<std::size_t> counts(peerEnds.size(), 0);
+                    for(const std::size_t idx : answer.resultIndices)
+                    {
+                        const auto it = std::upper_bound(peerEnds.begin(), peerEnds.end(), idx);
+                        if(it == peerEnds.end())
+                        {
+                            return total;
+                        }
+                        const std::size_t p = static_cast<std::size_t>(it - peerEnds.begin());
+                        maxCount = std::max(maxCount, ++counts[p]);
+                    }
+                    return maxCount;
+                };
                 for(const auto &answer : batchInfo.queriesAnswers)
                 {
                     const auto &[d, j] = origins[answer.id];
-                    domains[d].search->CountFound(big, queriesOf(*domains[d].search)[j].pointIdx, answer.finalResults.size());
+                    GhostSearch<PointT> &search = *domains[d].search;
+                    const bool isPartial = search.IsPartialBuild(*domains[d].mesh);
+                    const std::size_t cell = queriesOf(search)[j].pointIdx;
+                    if(not isPartial)
+                    {
+                        search.CountSmallRemote(cell, answer.finalResults.size(), 0, false);
+                    }
+                    else
+                    {
+                        const std::size_t total = answer.resultIndices.size();
+                        const std::size_t maxPeer = (total > GhostSearch<PointT>::MAX_POINTS_TO_GET && total <= GhostSearch<PointT>::PARTIAL_MAX_REMOTE_POINTS_TO_GET)
+                            ? maxSinglePeerCount(answer)
+                            : 0;
+                        search.CountSmallRemote(cell, total, maxPeer, true);
+                    }
+                }
+            }
+            if(not receiver.Pooled())
+            {
+                if constexpr(big)
+                {
+                    for(const auto &answer : batchInfo.queriesAnswers)
+                    {
+                        const auto &[d, j] = origins[answer.id];
+                        domains[d].search->CountFound(true, queriesOf(*domains[d].search)[j].pointIdx, answer.finalResults.size());
+                    }
                 }
                 return receivedCount;
             }

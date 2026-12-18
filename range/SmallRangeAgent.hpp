@@ -318,6 +318,7 @@ public:
     #ifdef MADVORO_WITH_MPI
         inline std::vector<std::vector<std::size_t>> &getSentPoints(){return this->pointsContainer.getSentData();};
         inline std::vector<std::vector<std::size_t>> &getRecvPoints(){return this->queryAgent->getRecvData();};
+        inline const std::vector<std::vector<std::size_t>> &getRecvPoints() const{return this->queryAgent->getRecvData();};
         inline std::vector<int> &getSentProc(){return this->pointsContainer.getSentProc();};
         inline std::vector<int> &getRecvProc(){return this->queryAgent->getRecvProc();};
 

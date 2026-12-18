@@ -50,9 +50,9 @@ public:
     }
 
     //! \brief One round's searches, answered by the ranks they reach (and other ranks' searches answered)
-    QueryBatchInfo<BigRangeQueryData<PointT>, PointT> Exchange(const std::vector<BigRangeQueryData<PointT>> &queries)
+    QueryBatchInfo<BigRangeQueryData<PointT>, PointT> Exchange(const std::vector<BigRangeQueryData<PointT>> &queries, std::uint16_t directFanoutLimit = 0)
     {
-        QueryBatchInfo<BigRangeQueryData<PointT>, PointT> batch = this->bigAgent.runBatch(queries);
+        QueryBatchInfo<BigRangeQueryData<PointT>, PointT> batch = this->bigAgent.runBatch(queries, directFanoutLimit);
         this->AddReceived(this->bigAgent.getRecvProc(), this->bigAgent.getRecvPoints(), batch.result.size());
         return batch;
     }
@@ -111,6 +111,11 @@ public:
     const SmallRangeAgent<PointT> &GetSmallAgent(void) const
     {
         return this->smallAgent;
+    }
+
+    const std::vector<std::vector<std::size_t>> &LastSmallRecvPoints(void) const
+    {
+        return this->smallAgent.getRecvPoints();
     }
 
 private:

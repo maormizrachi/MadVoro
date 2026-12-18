@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -205,6 +206,7 @@ class GhostSearch
 {
 public:
     static constexpr std::size_t MAX_POINTS_TO_GET = 64;
+    static constexpr std::size_t PARTIAL_MAX_REMOTE_POINTS_TO_GET = 3 * MAX_POINTS_TO_GET;
     static constexpr std::size_t LOCAL_MAX_POINTS_TO_GET = 128;
     static constexpr double RADIUS_GROWTH = 1.35;
     static constexpr double CARRIED_RADIUS_FACTOR = 1.1;
@@ -292,8 +294,15 @@ public:
         this->iterations = 0;
     }
 
+    bool IsPartialBuild(const GhostSearchMesh<PointT> &mesh) const
+    {
+        return this->currentRadiuses.size() < mesh.RankPointsNum();
+    }
+
     //! \brief 0-MPI local non-target pre-pass before Round 1: closes interior partial-build cells locally using
-    //! rankFinder_ so they never trigger unnecessary remote rounds or MAX_POINTS_TO_GET overflows.
+    //! rankFinder_ and inserts local non-target neighbors for boundary partial cells (tightening their Round-1
+    //! search radius via the Voronoi circumsphere bound without erasing external cells) so they avoid
+    //! unnecessary remote rounds and MAX_POINTS_TO_GET overflows.
     template <typename Reach = std::nullptr_t>
     void PrePassLocal(GhostSearchMesh<PointT> &mesh, const Reach *reachesOtherRanks = nullptr)
     {
@@ -301,11 +310,13 @@ public:
         {
             return;
         }
+        const bool isPartialBuild = this->IsPartialBuild(mesh);
         std::vector<std::size_t> candidates(this->smallPoints.begin(), this->smallPoints.end());
         std::vector<std::size_t> nextCandidates;
         std::vector<SmallRangeQueryData<PointT>> localQueries;
         std::vector<std::pair<std::size_t, PointT>> found;
         constexpr int kMaxLocalPrePassIters = 4;
+        constexpr double kPrePassTightenFactor = 2.001;
         for(int iter = 0; iter < kMaxLocalPrePassIters and not candidates.empty(); ++iter)
         {
             localQueries.clear();
@@ -318,20 +329,23 @@ public:
                     continue;
                 }
                 const PointT &point = mesh.Point(cell);
-                if(this->CutsAnyBoxFace(point, radius))
-                {
-                    continue;
-                }
                 SmallRangeQueryData<PointT> query;
                 query.pointIdx = cell;
                 query.center = {point.x, point.y, point.z};
                 query.radius = radius;
                 query.maxPointsToGet = LOCAL_MAX_POINTS_TO_GET + 1;
-                if constexpr(not std::is_same_v<Reach, std::nullptr_t>)
+                if(not isPartialBuild)
                 {
-                    if(reachesOtherRanks != nullptr and reachesOtherRanks->ReachesOtherRanks(query))
+                    if(this->CutsAnyBoxFace(point, radius))
                     {
                         continue;
+                    }
+                    if constexpr(not std::is_same_v<Reach, std::nullptr_t>)
+                    {
+                        if(reachesOtherRanks != nullptr and reachesOtherRanks->ReachesOtherRanks(query))
+                        {
+                            continue;
+                        }
                     }
                 }
                 localQueries.push_back(query);
@@ -363,12 +377,49 @@ public:
             for(size_t i = 0; i < localQueries.size(); ++i)
             {
                 const std::size_t cell = localQueries[i].pointIdx;
-                if(answers[i].size() > LOCAL_MAX_POINTS_TO_GET)
+                const bool truncated = (answers[i].size() > LOCAL_MAX_POINTS_TO_GET);
+                const double maxRadius = this->CellMaxRadius(mesh, cell);
+                if(isPartialBuild and maxRadius > 0.0 and std::isfinite(maxRadius))
                 {
-                    // Local search truncated: keep in smallPoints for Round 1 without declaring finished.
+                    // Any subset of global generators gives an upper bound on the exact Voronoi radius,
+                    // so min(currentRadiuses[cell], 2.001 * maxRadius) never under-estimates 2 * R_exact.
+                    const double tightRadius = kPrePassTightenFactor * maxRadius;
+                    if(std::isfinite(tightRadius) and tightRadius > 0.0 and tightRadius < this->currentRadiuses[cell])
+                    {
+                        this->currentRadiuses[cell] = tightRadius;
+                    }
+                }
+                if(truncated)
+                {
+                    // Local search truncated: never declare finished; retry locally only if tightening shrank radius.
+                    if(isPartialBuild and this->currentRadiuses[cell] < localQueries[i].radius)
+                    {
+                        nextCandidates.push_back(cell);
+                    }
                     continue;
                 }
-                const double maxRadius = this->CellMaxRadius(mesh, cell);
+                bool external = false;
+                if(isPartialBuild)
+                {
+                    const PointT &point = mesh.Point(cell);
+                    const double rCur = this->currentRadiuses[cell];
+                    external = this->CutsAnyBoxFace(point, rCur);
+                    if constexpr(not std::is_same_v<Reach, std::nullptr_t>)
+                    {
+                        if(not external and reachesOtherRanks != nullptr)
+                        {
+                            SmallRangeQueryData<PointT> checkQuery = localQueries[i];
+                            checkQuery.radius = rCur;
+                            external = reachesOtherRanks->ReachesOtherRanks(checkQuery);
+                        }
+                    }
+                }
+                if(external)
+                {
+                    // Reaches a box wall or another rank: keep in smallPoints for Round 1 (do not grow
+                    // before remote/mirror neighbors arrive; local non-target neighbors are already inserted).
+                    continue;
+                }
                 if(this->currentRadiuses[cell] >= 2 * maxRadius)
                 {
                     mesh.SetCarriedRadius(cell, CARRIED_RADIUS_FACTOR * (2 * maxRadius));
@@ -566,6 +617,25 @@ public:
         (big ? this->bigResults : this->smallResults)[cell] += count;
     }
 
+    //! \brief Records a remote SmallRange query's result for `cell`: full builds preserve exact total-sum
+    //! semantics (0 ULP Global invariance); partial builds overflow iff any individual peer truncated
+    //! (> MAX_POINTS_TO_GET) or total remote points exceed PARTIAL_MAX_REMOTE_POINTS_TO_GET.
+    void CountSmallRemote(std::size_t cell, std::size_t totalCount, std::size_t maxPeerCount, bool isPartial)
+    {
+        std::size_t &cellCount = this->smallResults[cell];
+        if(not isPartial)
+        {
+            cellCount += totalCount;
+            return;
+        }
+        if(maxPeerCount > MAX_POINTS_TO_GET)
+        {
+            cellCount = std::max(cellCount, PARTIAL_MAX_REMOTE_POINTS_TO_GET + 1);
+            return;
+        }
+        cellCount += totalCount;
+    }
+
     //! \brief Points other ranks sent for one of this round's searches (indices among all the rank's points), kept for the round's end
     void AddRemoteAnswer(bool big, std::size_t query, std::vector<std::size_t> points)
     {
@@ -580,8 +650,10 @@ public:
         {
             std::vector<std::size_t> &into = received[answer.big ? 0 : 1];
             into.insert(into.end(), answer.points.begin(), answer.points.end());
-            const std::size_t cell = answer.big ? this->bigQueries[answer.query].pointIdx : this->smallQueries[answer.query].pointIdx;
-            this->CountFound(answer.big, cell, answer.points.size());
+            if(answer.big)
+            {
+                this->CountFound(true, this->bigQueries[answer.query].pointIdx, answer.points.size());
+            }
         }
         this->remoteAnswers.clear();
         return received;
@@ -631,11 +703,12 @@ public:
         this->lastRoundOverflows_ = 0;
         this->lastRoundGrowthSteps_ = 0;
         this->lastRoundFinishedPoints_ = 0;
+        const std::size_t smallOverflowLimit = this->IsPartialBuild(mesh) ? PARTIAL_MAX_REMOTE_POINTS_TO_GET : MAX_POINTS_TO_GET;
         boost::container::flat_set<size_t> newSmallPoints, newLargePoints;
         for(const std::pair<size_t, size_t> &cellResult : this->smallResults)
         {
             const size_t &cell = cellResult.first;
-            if(cellResult.second > MAX_POINTS_TO_GET)
+            if(cellResult.second > smallOverflowLimit)
             {
                 // too many points: search for this cell as large from the next round
                 newLargePoints.insert(cell);
@@ -743,7 +816,7 @@ private:
         this->bigQueries.clear();
         if(this->iterations > 1 and not this->largePoints.empty())
         {
-            // on its first round as large a cell asks only the close ranks
+            // on its first round as large a cell asks only the close ranks (BigRangeTalkAgent gates pruning by fanout on partial builds)
             std::vector<std::pair<std::size_t, bool>> largeCells;
             largeCells.reserve(this->largePoints.size());
             for(const size_t &cell : this->largePoints)
@@ -895,7 +968,7 @@ private:
                 if(answers[i].size() > LOCAL_MAX_POINTS_TO_GET)
                 {
                     size_t &cellCount = results[localQueries[i].pointIdx];
-                    cellCount = std::max(cellCount, MAX_POINTS_TO_GET + 1);
+                    cellCount = std::max(cellCount, std::max(MAX_POINTS_TO_GET, PARTIAL_MAX_REMOTE_POINTS_TO_GET) + 1);
                 }
             }
             return;
