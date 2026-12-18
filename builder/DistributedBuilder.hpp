@@ -118,13 +118,15 @@ public:
             std::vector<PointT> carried;
             std::vector<int> carriedSentProcs, carriedReceivedProcs;
             std::vector<std::vector<std::size_t>> carriedSentPoints, carriedReceivedPoints;
+            const bool localRetainFlat = (count == 1) and RetainOneDomainFlatGeometry();
+            bool anyRetainFlat = localRetainFlat;
             if(request != nullptr)
             {
                 // the ghost tables are this search's (a build that searches no other rank keeps the mesh's)
                 out.duplicatedProcs.clear();
                 out.duplicatedPoints.clear();
                 out.ghostIndices.clear();
-                this->CarryGhosts(*request, rankPoints, cells.size(), carried, carriedSentProcs, carriedSentPoints, carriedReceivedProcs, carriedReceivedPoints);
+                this->CarryGhosts(*request, rankPoints, cells.size(), localRetainFlat, anyRetainFlat, carried, carriedSentProcs, carriedSentPoints, carriedReceivedProcs, carriedReceivedPoints);
             }
             const std::vector<PointT> *carriedGhosts = (request != nullptr) ? &carried : nullptr;
         #else // MADVORO_WITH_MPI
@@ -159,7 +161,14 @@ public:
             {
                 const auto ghostTablesStart = std::chrono::high_resolution_clock::now();
                 this->GhostTables(carriedReceivedProcs, carriedReceivedPoints, out);
-                this->PruneGhostTables(cells, out);
+                // Gate Phase-1 pruning and Phase-2 point compaction atomically: if any rank retains
+                // one-domain FlatVoronoi/FlatMesh (non-Serial madvoro.geometry), skip PruneGhostTables
+                // collectively so Nghost_, out.points, periodicImageTranslation_, FlatMesh, and FlatVoronoi
+                // stay 100% consistent with zero orphan ghosts and zero deadlock on mixed count==1/count>1 ranks.
+                if(not anyRetainFlat)
+                {
+                    this->PruneGhostTables(cells, out);
+                }
                 out.stageSeconds[6] += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - ghostTablesStart).count();
                 if(this->exchange)
                 {
@@ -495,7 +504,7 @@ private:
 
     #ifdef MADVORO_WITH_MPI
         // sends each rank of `request` its carried points (of the cells), and gives the points received: the ranks and indices sent and received (each received point's index among them)
-        void CarryGhosts(const ExchangeRequest &request, const std::vector<PointT> &rankPoints, std::size_t cellsNum, std::vector<PointT> &carried, std::vector<int> &sentProcs, std::vector<std::vector<std::size_t>> &sentPoints, std::vector<int> &receivedProcs, std::vector<std::vector<std::size_t>> &receivedPoints) const
+        void CarryGhosts(const ExchangeRequest &request, const std::vector<PointT> &rankPoints, std::size_t cellsNum, bool localRetainFlat, bool &anyRetainFlat, std::vector<PointT> &carried, std::vector<int> &sentProcs, std::vector<std::vector<std::size_t>> &sentPoints, std::vector<int> &receivedProcs, std::vector<std::vector<std::size_t>> &receivedPoints) const
         {
             carried.clear();
             int hasAnyCarry = 0;
@@ -518,11 +527,14 @@ private:
             // Skip carrying ghosts whenever no rank has carried ghosts OR any rank is doing a partial build,
             // preventing FULL/b34 carried ghosts from bloating tiny b30/b31 partial triangulations and
             // avoiding 3*comm_size vector allocations on the common empty/partial fast path.
-            int carryVotes[2] = {
+            // Also fuse whether any rank retains one-domain flat geometry so PruneGhostTables gating stays collective.
+            int carryVotes[3] = {
                 hasAnyCarry,
-                (cellsNum < rankPoints.size()) ? 1 : 0
+                (cellsNum < rankPoints.size()) ? 1 : 0,
+                localRetainFlat ? 1 : 0
             };
-            MPI_Allreduce(MPI_IN_PLACE, carryVotes, 2, MPI_INT, MPI_MAX, request.comm);
+            MPI_Allreduce(MPI_IN_PLACE, carryVotes, 3, MPI_INT, MPI_MAX, request.comm);
+            anyRetainFlat = (carryVotes[2] != 0);
             if(carryVotes[0] == 0 or carryVotes[1] != 0)
             {
                 return;
@@ -749,9 +761,25 @@ private:
                 }
 
                 // Single non-blocking exchange over existing peers (known byte lengths, cyclic send stagger).
+                // Pre-validate and reserve exact MPI request count before posting any MPI_Irecv/MPI_Isend.
                 static constexpr std::size_t CHUNK_MAX = static_cast<std::size_t>(std::numeric_limits<int>::max());
+                std::size_t totalReqs = 0;
+                for(std::size_t p = 0; p < peerCount; ++p)
+                {
+                    const std::size_t bytes = peerOffsets[p + 1] - peerOffsets[p];
+                    if(bytes == 0 || out.duplicatedProcs[p] == myRank)
+                    {
+                        continue;
+                    }
+                    const std::size_t chunks = (bytes - 1) / CHUNK_MAX + 1;
+                    if(chunks > (CHUNK_MAX - totalReqs) / 2)
+                    {
+                        throw MadVoro::Exception::MadVoroException("DistributedBuilder::PruneGhostTables: MPI request count overflow");
+                    }
+                    totalReqs += 2 * chunks;
+                }
                 std::vector<MPI_Request> requests;
-                requests.reserve(2 * peerCount);
+                requests.reserve(totalReqs);
                 for(std::size_t p = 0; p < peerCount; ++p)
                 {
                     const std::size_t bytes = peerOffsets[p + 1] - peerOffsets[p];
@@ -803,10 +831,6 @@ private:
                 }
                 if(not requests.empty())
                 {
-                    if(requests.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
-                    {
-                        throw MadVoro::Exception::MadVoroException("DistributedBuilder::PruneGhostTables: MPI request count overflow");
-                    }
                     MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
                 }
 
@@ -1105,6 +1129,14 @@ private:
         }
     }
 
+    static bool RetainOneDomainFlatGeometry(void)
+    {
+        return VOLT::detail::Effective("madvoro.geometry", false).backend != VOLT::Backend::Serial or
+               VOLT::detail::Effective("madvoro.geometry.circumcenters", false).backend != VOLT::Backend::Serial or
+               VOLT::detail::Effective("madvoro.geometry.faces", false).backend != VOLT::Backend::Serial or
+               VOLT::detail::Effective("madvoro.geometry.moments", false).backend != VOLT::Backend::Serial;
+    }
+
     // the build of one domain: its points (taken from the part), 4 unused points, then its ghosts
     void OneDomainOutput(Part &part, DistributedBuild<PointT> &out) const
     {
@@ -1156,7 +1188,7 @@ private:
             out.CM[meshIndex(p)] = part.CM[p];
         }
         ContainerOps::release_container_memory(part.CM);
-        if(VOLT::detail::Effective("madvoro.geometry", false).backend == VOLT::Backend::Serial)
+        if(not RetainOneDomainFlatGeometry())
         {
             part.voronoi = Geometry::FlatVoronoi();
             part.builder->ReleaseFlatMesh();
@@ -1219,8 +1251,9 @@ private:
             part.builder->Add(*carriedGhosts);
         }
 
+        const bool isPartialBuild = (cellsNum < rankPoints.size());
         GhostSearch<PointT> search(this->rankFinder_.get(), this->rankFinder_.get());
-        search.Begin(domain, part.rankIndex, cellsNum, radii, &part.points);
+        search.Begin(domain, part.rankIndex, cellsNum, radii, &part.points, isPartialBuild);
         PartMesh mesh(part, rankPoints, nullptr, radii);
         std::vector<GhostDomain<PointT>> domains = {{&search, &mesh}};
         const auto oneByOne = [](std::size_t domainsNum, const auto &task)
@@ -1339,6 +1372,7 @@ private:
             part.finder = std::make_shared<SubdomainRangeFinder<PointT>>(pointsFinder, otherRankPoints, grid, static_cast<subdomain_t>(s));
             part.search = std::make_unique<GhostSearch<PointT>>(part.finder.get(), pointsFinder.get());
         }
+        const bool isPartialBuild = (pointsNum < rankPointsNum);
         forEachSubdomain([&](std::size_t s)
         {
             Part &part = this->parts[s];
@@ -1352,7 +1386,7 @@ private:
             }
             this->InitialRadii(part, rankPoints, radii);
             part.builder->Build(part.points, domain, HilbertOrder(part.points));
-            part.search->Begin(domain, part.rankIndex, part.cellsNum, radii, &part.points);
+            part.search->Begin(domain, part.rankIndex, part.cellsNum, radii, &part.points, isPartialBuild);
         });
         lap();
         out.stageSeconds[1] = phases.back();

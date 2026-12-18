@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <set>
 #include <type_traits>
 #include <unordered_set>
@@ -231,7 +232,7 @@ public:
     GhostSearch &operator=(const GhostSearch &) = delete;
 
     //! \brief Starts a search for the cells `cells` lists (cell to index among all the rank's points), from their radii
-    void Begin(const BuildDomain<PointT> &domain, const AllPointsMap &cells, std::size_t cellsNum, const std::vector<double> &radii, const std::vector<PointT> *cellPoints = nullptr)
+    void Begin(const BuildDomain<PointT> &domain, const AllPointsMap &cells, std::size_t cellsNum, const std::vector<double> &radii, const std::vector<PointT> *cellPoints = nullptr, std::optional<bool> isPartialBuild = std::nullopt)
     {
         this->box = domain.box;
         this->normals = domain.normals;
@@ -241,6 +242,9 @@ public:
         this->hasGeneratorPlane_ = domain.hasGeneratorPlane;
         this->generatorPlaneNormal_ = domain.generatorPlaneNormal;
         this->generatorPlaneOffset_ = domain.generatorPlaneOffset;
+        this->partialBuildOverride_ = isPartialBuild.has_value()
+            ? (*isPartialBuild ? std::int8_t(1) : std::int8_t(0))
+            : std::int8_t(-1);
         this->smallPoints.clear();
         this->largePoints.clear();
         this->firstLargeIteration.clear();
@@ -297,6 +301,10 @@ public:
 
     bool IsPartialBuild(const GhostSearchMesh<PointT> &mesh) const
     {
+        if(this->partialBuildOverride_ >= 0)
+        {
+            return this->partialBuildOverride_ != 0;
+        }
         return this->currentRadiuses.size() < mesh.RankPointsNum();
     }
 
@@ -307,11 +315,10 @@ public:
     template <typename Reach = std::nullptr_t>
     void PrePassLocal(GhostSearchMesh<PointT> &mesh, const Reach *reachesOtherRanks = nullptr)
     {
-        if(this->HasPeriodicBoundaries() or this->smallPoints.empty() or not this->CanFindLocalPoints(mesh.RankPointsNum()))
+        if(not this->IsPartialBuild(mesh) or this->HasPeriodicBoundaries() or this->smallPoints.empty() or not this->CanFindLocalPoints(mesh.RankPointsNum()))
         {
             return;
         }
-        const bool isPartialBuild = this->IsPartialBuild(mesh);
         std::vector<std::size_t> candidates(this->smallPoints.begin(), this->smallPoints.end());
         std::vector<std::size_t> nextCandidates;
         std::vector<SmallRangeQueryData<PointT>> localQueries;
@@ -335,20 +342,6 @@ public:
                 query.center = {point.x, point.y, point.z};
                 query.radius = radius;
                 query.maxPointsToGet = LOCAL_MAX_POINTS_TO_GET + 1;
-                if(not isPartialBuild)
-                {
-                    if(this->CutsAnyBoxFace(point, radius))
-                    {
-                        continue;
-                    }
-                    if constexpr(not std::is_same_v<Reach, std::nullptr_t>)
-                    {
-                        if(reachesOtherRanks != nullptr and reachesOtherRanks->ReachesOtherRanks(query))
-                        {
-                            continue;
-                        }
-                    }
-                }
                 localQueries.push_back(query);
             }
             if(localQueries.empty())
@@ -380,7 +373,7 @@ public:
                 const std::size_t cell = localQueries[i].pointIdx;
                 const bool truncated = (answers[i].size() > LOCAL_MAX_POINTS_TO_GET);
                 const double maxRadius = this->CellMaxRadius(mesh, cell);
-                if(isPartialBuild and maxRadius > 0.0 and std::isfinite(maxRadius))
+                if(maxRadius > 0.0 and std::isfinite(maxRadius))
                 {
                     // Any subset of global generators gives an upper bound on the exact Voronoi radius,
                     // so min(currentRadiuses[cell], 2.001 * maxRadius) never under-estimates 2 * R_exact.
@@ -393,27 +386,27 @@ public:
                 if(truncated)
                 {
                     // Local search truncated: never declare finished; retry locally only if tightening shrank radius.
-                    if(isPartialBuild and this->currentRadiuses[cell] < localQueries[i].radius)
+                    if(this->currentRadiuses[cell] < localQueries[i].radius)
                     {
                         nextCandidates.push_back(cell);
                     }
                     continue;
                 }
-                bool external = false;
-                if(isPartialBuild)
+                const PointT &point = mesh.Point(cell);
+                const double rCur = this->currentRadiuses[cell];
+                bool external = this->CutsAnyBoxFace(point, rCur);
+                if constexpr(not std::is_same_v<Reach, std::nullptr_t>)
                 {
-                    const PointT &point = mesh.Point(cell);
-                    const double rCur = this->currentRadiuses[cell];
-                    external = this->CutsAnyBoxFace(point, rCur);
-                    if constexpr(not std::is_same_v<Reach, std::nullptr_t>)
+                    if(not external and reachesOtherRanks != nullptr)
                     {
-                        if(not external and reachesOtherRanks != nullptr)
-                        {
-                            SmallRangeQueryData<PointT> checkQuery = localQueries[i];
-                            checkQuery.radius = rCur;
-                            external = reachesOtherRanks->ReachesOtherRanks(checkQuery);
-                        }
+                        SmallRangeQueryData<PointT> checkQuery = localQueries[i];
+                        checkQuery.radius = rCur;
+                        external = reachesOtherRanks->ReachesOtherRanks(checkQuery);
                     }
+                }
+                else
+                {
+                    (void)reachesOtherRanks;
                 }
                 if(external)
                 {
@@ -1003,6 +996,7 @@ private:
     double generatorPlaneOffset_ = 0.0;
     bool useBitset_ = false;
     bool useImageBitset_ = false;
+    std::int8_t partialBuildOverride_ = -1;
     std::size_t finderPointCount_ = 0;
     std::size_t imageFinderPointCount_ = 0;
     boost::container::flat_set<size_t> smallPoints, largePoints;
